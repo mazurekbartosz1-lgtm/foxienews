@@ -50,6 +50,8 @@ import {
   type GenerateWeeklyReviewFn,
 } from "./services/weeklyReviewAgent.js";
 import {
+  cleanupGoogleForClosedTasks,
+  markGoogleSyncIdsResolved,
   runTaskReconcilerAgent,
   type MatchCompletedTasksFn,
 } from "./services/taskReconciler.js";
@@ -411,17 +413,48 @@ export function createApp(deps: AppDeps = {}): express.Express {
       }
 
       let commitSha: string | undefined;
+      let finalMarkdown = toggled.markdown;
       if (toggled.changed) {
+        if (completed) {
+          const gClient = deps.googleClient ?? createGoogleWorkspaceClient();
+          if (gClient.isConfigured()) {
+            try {
+              const cleanup = await cleanupGoogleForClosedTasks({
+                closedTaskTexts: [text],
+                pageMarkdowns: [finalMarkdown],
+                googleClient: gClient,
+                nowDate: getNow(),
+              });
+              if (cleanup.resolvedSyncIds.length > 0) {
+                const marked = markGoogleSyncIdsResolved({
+                  markdown: finalMarkdown,
+                  resolved: cleanup.resolvedSyncIds,
+                  dateStr: updatedAtIso.slice(0, 10),
+                  updatedAtIso,
+                });
+                if (marked.changed) {
+                  finalMarkdown = marked.markdown;
+                }
+              }
+            } catch (googleErr) {
+              console.warn(
+                "[/api/tasks/toggle] Best-effort Google cleanup failed:",
+                googleErr instanceof Error ? googleErr.message : String(googleErr),
+              );
+            }
+          }
+        }
+
         const commitRes = await client.commitAtomicChanges({
           commitMessage: `agent(tasks): ${completed ? "done" : "reopen"} ${text.slice(0, 60)}`,
-          changes: [{ path: sourcePath, content: toggled.markdown }],
+          changes: [{ path: sourcePath, content: finalMarkdown }],
         });
         commitSha = commitRes.commitSha;
 
         const page = buildWikiPageDoc({
           path: sourcePath,
           relativePath,
-          markdown: toggled.markdown,
+          markdown: finalMarkdown,
           updatedAt: updatedAtIso,
         });
         await vaultStore.upsertWikiPage(page);
@@ -429,7 +462,7 @@ export function createApp(deps: AppDeps = {}): express.Express {
         const nextTasks = isTaskSourceExcluded(relativePath)
           ? []
           : extractTasksFromMarkdown({
-              markdown: toggled.markdown,
+              markdown: finalMarkdown,
               sourcePath,
               sourceSlug: page.slug,
               updatedAt: updatedAtIso,

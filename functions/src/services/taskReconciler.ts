@@ -7,12 +7,17 @@ import type {
 } from "../types/api.js";
 import type { VaultStore } from "./firestoreStore.js";
 import type { AtomicFileChange, GitHubVaultClient } from "./github.js";
-import type { GoogleTaskItem, GoogleWorkspaceClient } from "./googleWorkspace.js";
+import type {
+  GoogleCalendarEventItem,
+  GoogleTaskItem,
+  GoogleWorkspaceClient,
+} from "./googleWorkspace.js";
 import { slugifyPolish } from "./markdown.js";
 import {
   buildWikiPageDoc,
   cleanTaskLineText,
   extractTasksFromMarkdown,
+  parseFrontmatter,
   toggleTaskInMarkdown,
 } from "./wikiParser.js";
 import { extractVaultRelativePath, isTaskSourceExcluded } from "./wikiSync.js";
@@ -35,11 +40,51 @@ export interface EvidenceClosureProposal {
   reason: string;
 }
 
+export interface GoogleTaskCompletionProposal {
+  listId: string;
+  taskId: string;
+  title?: string;
+  confidence: number;
+  reason: string;
+}
+
+export interface CalendarDeletionProposal {
+  eventId: string;
+  summary?: string;
+  confidence: number;
+  reason: string;
+}
+
+export interface GoogleSyncEntry {
+  kind: "calendar" | "task";
+  id: string;
+  title: string;
+  start?: string;
+  listName?: string;
+}
+
 export type MatchCompletedTasksFn = (input: {
   noteDate: string;
   openTasks: Array<{ sourcePath: string; text: string }>;
   evidenceText: string;
-}) => Promise<{ summary: string; closures: EvidenceClosureProposal[] }>;
+  openGoogleTasks?: Array<{
+    id: string;
+    listId: string;
+    listTitle: string;
+    title: string;
+  }>;
+  upcomingCalendarEvents?: Array<{
+    id: string;
+    summary: string;
+    start: string;
+    description?: string;
+  }>;
+}) => Promise<{
+  summary: string;
+  closures: EvidenceClosureProposal[];
+  googleTaskCompletions?: GoogleTaskCompletionProposal[];
+  calendarDeletions?: CalendarDeletionProposal[];
+}>;
 
 function joinRepoPath(prefix: string | undefined, relativePath: string): string {
   const cleanPrefix = (prefix ?? "").replace(/^\/+|\/+$/g, "");
@@ -80,20 +125,173 @@ export function isReconcilableWikiPath(relPath: string): boolean {
   return true;
 }
 
+const MATCH_STOPWORDS = new Set([
+  "w",
+  "we",
+  "na",
+  "do",
+  "od",
+  "po",
+  "za",
+  "z",
+  "ze",
+  "o",
+  "i",
+  "a",
+  "lub",
+  "oraz",
+  "dla",
+  "aby",
+  "zeby",
+  "sie",
+  "tel",
+  "godz",
+  "godziny",
+  "godzinie",
+  "sprawie",
+  "temat",
+]);
+
 function normalizeForMatch(raw: string): string {
   return slugifyPolish(
     raw
       .replace(/@due\(\d{4}-\d{2}-\d{2}\)/gi, " ")
       .replace(/#[A-Za-z0-9_\-ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]+/g, " ")
       .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2")
-      .replace(/\[\[([^\]]+)\]\]/g, "$1"),
+      .replace(/\[\[([^\]]+)\]\]/g, "$1")
+      .replace(/(?:\+?\d[\d\s-]{6,}\d)/g, " ")
+      .replace(/\b\d{1,2}[:.]\d{2}\b/g, " "),
   ).replace(/-/g, " ");
 }
 
 function meaningfulTokens(raw: string): string[] {
   return normalizeForMatch(raw)
     .split(" ")
-    .filter((tok) => tok.length > 2);
+    .filter((tok) => tok.length > 2 && !MATCH_STOPWORDS.has(tok));
+}
+
+function stemTokens(raw: string): string[] {
+  return Array.from(
+    new Set(
+      meaningfulTokens(raw).map((tok) => (tok.length >= 5 ? tok.slice(0, 5) : tok)),
+    ),
+  );
+}
+
+function extractActionCategory(raw: string): "call" | "visit" | "other" {
+  const norm = normalizeForMatch(raw);
+  const hasCall = /\b(?:zadzwon\w*|telefon\w*|dzwon\w*)\b/.test(norm);
+  const hasVisit = /\b(?:wizyt\w*|jechac|pojech\w*|spotk\w*|ogledz\w*|przeglad\w*)\b/.test(norm);
+  if (hasCall && !hasVisit) return "call";
+  if (hasVisit && !hasCall) return "visit";
+  return "other";
+}
+
+function extractDueDateYmd(raw: string): string | null {
+  const match = raw.match(/@due\((\d{4}-\d{2}-\d{2})\)/i);
+  return match ? match[1] : null;
+}
+
+export function parseGoogleSyncEntries(markdown: string): GoogleSyncEntry[] {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const entries: GoogleSyncEntry[] = [];
+  let inGoogleSync = false;
+
+  for (const line of lines) {
+    const h2 = line.match(/^##\s+(.+)$/);
+    if (h2) {
+      inGoogleSync = h2[1].trim().toLowerCase() === "synchronizacja google";
+      continue;
+    }
+    if (!inGoogleSync) continue;
+
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("- ") || trimmed.startsWith("- ~~")) continue;
+    if (/\*\((?:usunięto|ukończono)\b/i.test(trimmed)) continue;
+
+    const idMatch = trimmed.match(/\bid:\s*`([^`]+)`/i);
+    if (!idMatch) continue;
+    const id = idMatch[1].trim();
+    const titleMatch = trimmed.match(/\*\*([^*]+)\*\*/);
+    const title = titleMatch ? titleMatch[1].trim() : "";
+
+    if (/^-+\s*Kalendarz\b/i.test(trimmed)) {
+      const startMatch = trimmed.match(/\*\*[^*]+\*\*\s*\(([^,)]+)/);
+      entries.push({
+        kind: "calendar",
+        id,
+        title,
+        ...(startMatch ? { start: startMatch[1].trim() } : {}),
+      });
+    } else if (/^-+\s*Google\s+(?:Tasks|Lista)\s*\(([^)]+)\)/i.test(trimmed)) {
+      const listMatch = trimmed.match(/^-+\s*Google\s+(?:Tasks|Lista)\s*\(([^)]+)\)/i);
+      entries.push({
+        kind: "task",
+        id,
+        title,
+        ...(listMatch ? { listName: listMatch[1].trim() } : {}),
+      });
+    }
+  }
+
+  return entries;
+}
+
+export function markGoogleSyncIdsResolved(params: {
+  markdown: string;
+  resolved: ReadonlyArray<{ id: string; status: "usunięto" | "ukończono" }>;
+  dateStr: string;
+  updatedAtIso?: string;
+}): { markdown: string; changed: boolean } {
+  if (params.resolved.length === 0) {
+    return { markdown: params.markdown, changed: false };
+  }
+
+  const statusById = new Map<string, "usunięto" | "ukończono">();
+  for (const item of params.resolved) {
+    if (item.id.trim()) {
+      statusById.set(item.id.trim(), item.status);
+    }
+  }
+  if (statusById.size === 0) {
+    return { markdown: params.markdown, changed: false };
+  }
+
+  const normalized = params.markdown.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  let inGoogleSync = false;
+  let changed = false;
+
+  const updatedLines = lines.map((line) => {
+    const h2 = line.match(/^##\s+(.+)$/);
+    if (h2) {
+      inGoogleSync = h2[1].trim().toLowerCase() === "synchronizacja google";
+      return line;
+    }
+    if (!inGoogleSync) return line;
+
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("- ") || trimmed.startsWith("- ~~")) return line;
+    const idMatch = trimmed.match(/\bid:\s*`([^`]+)`/i);
+    if (!idMatch) return line;
+
+    const status = statusById.get(idMatch[1].trim());
+    if (!status) return line;
+
+    changed = true;
+    const body = trimmed.slice(2).trim();
+    return `- ~~${body}~~ *(${status} ${params.dateStr})*`;
+  });
+
+  if (!changed) {
+    return { markdown: params.markdown, changed: false };
+  }
+
+  let nextMd = updatedLines.join("\n");
+  if (params.updatedAtIso && /^updated_at\s*:/m.test(nextMd)) {
+    nextMd = nextMd.replace(/^updated_at:\s*.*$/m, `updated_at: ${params.updatedAtIso}`);
+  }
+  return { markdown: nextMd, changed: true };
 }
 
 /**
@@ -236,11 +434,11 @@ export function matchCompletedGoogleTasks(
   return closures;
 }
 
-async function fetchCompletedGoogleTasks(
+async function fetchAllGoogleTasks(
   googleClient?: GoogleWorkspaceClient,
-): Promise<GoogleTaskItem[]> {
+): Promise<{ openTasks: GoogleTaskItem[]; completedTasks: GoogleTaskItem[] }> {
   if (!googleClient || !googleClient.isConfigured() || !googleClient.listTasks) {
-    return [];
+    return { openTasks: [], completedTasks: [] };
   }
 
   try {
@@ -262,21 +460,212 @@ async function fetchCompletedGoogleTasks(
         }
       }),
     );
-    return results.flat().filter((item) => item.status === "completed");
+    const all = results.flat();
+    return {
+      openTasks: all.filter((item) => item.status !== "completed"),
+      completedTasks: all.filter((item) => item.status === "completed"),
+    };
   } catch (err) {
     console.warn(
       "[taskReconciler] Google Tasks fetch skipped:",
+      err instanceof Error ? err.message : String(err),
+    );
+    return { openTasks: [], completedTasks: [] };
+  }
+}
+
+async function fetchUpcomingCalendarEvents(
+  googleClient?: GoogleWorkspaceClient,
+  nowDate: Date = new Date(),
+): Promise<GoogleCalendarEventItem[]> {
+  if (!googleClient || !googleClient.isConfigured() || !googleClient.listCalendarEvents) {
+    return [];
+  }
+
+  try {
+    const timeMin = new Date(nowDate.getTime() - 12 * 60 * 60 * 1000).toISOString();
+    const timeMax = new Date(nowDate.getTime() + 14 * 24 * 60 * 60 * 1000).toISOString();
+    return await googleClient.listCalendarEvents({ timeMin, timeMax });
+  } catch (err) {
+    console.warn(
+      "[taskReconciler] Google Calendar fetch skipped:",
       err instanceof Error ? err.message : String(err),
     );
     return [];
   }
 }
 
+function isStrongStemMatch(aRaw: string, bRaw: string, minRatio = 0.55): boolean {
+  const normA = normalizeForMatch(aRaw);
+  const normB = normalizeForMatch(bRaw);
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  if (
+    normA.length >= 12 &&
+    normB.length >= 12 &&
+    (normA.includes(normB) || normB.includes(normA))
+  ) {
+    return true;
+  }
+
+  const stemsA = stemTokens(aRaw);
+  const stemsB = new Set(stemTokens(bRaw));
+  if (stemsA.length === 0 || stemsB.size === 0) return false;
+  const intersection = stemsA.filter((s) => stemsB.has(s)).length;
+  const minSize = Math.min(stemsA.length, stemsB.size);
+  const ratio = minSize > 0 ? intersection / minSize : 0;
+  return intersection >= 2 && ratio >= minRatio;
+}
+
+export async function cleanupGoogleForClosedTasks(params: {
+  closedTaskTexts: readonly string[];
+  pageMarkdowns?: readonly string[];
+  googleClient?: GoogleWorkspaceClient;
+  openGoogleTasks?: readonly GoogleTaskItem[];
+  upcomingCalendarEvents?: readonly GoogleCalendarEventItem[];
+  skipTaskIds?: ReadonlySet<string>;
+  skipEventIds?: ReadonlySet<string>;
+  nowDate?: Date;
+}): Promise<{
+  googleTasksCompleted: Array<{ id: string; listId: string; title: string; reason: string }>;
+  calendarEventsDeleted: Array<{ id: string; summary: string; reason: string }>;
+  resolvedSyncIds: Array<{ id: string; status: "usunięto" | "ukończono" }>;
+}> {
+  const googleTasksCompleted: Array<{
+    id: string;
+    listId: string;
+    title: string;
+    reason: string;
+  }> = [];
+  const calendarEventsDeleted: Array<{ id: string; summary: string; reason: string }> = [];
+  const resolvedSyncIds: Array<{ id: string; status: "usunięto" | "ukończono" }> = [];
+
+  if (
+    params.closedTaskTexts.length === 0 ||
+    !params.googleClient ||
+    !params.googleClient.isConfigured()
+  ) {
+    return { googleTasksCompleted, calendarEventsDeleted, resolvedSyncIds };
+  }
+
+  const syncEntries = (params.pageMarkdowns ?? []).flatMap((md) =>
+    parseGoogleSyncEntries(md),
+  );
+  const pageSyncTaskIds = new Set(
+    syncEntries.filter((e) => e.kind === "task").map((e) => e.id),
+  );
+  const pageSyncEventIds = new Set(
+    syncEntries.filter((e) => e.kind === "calendar").map((e) => e.id),
+  );
+
+  const openGoogleTasks =
+    params.openGoogleTasks ?? (await fetchAllGoogleTasks(params.googleClient)).openTasks;
+  const upcomingEvents =
+    params.upcomingCalendarEvents ??
+    (await fetchUpcomingCalendarEvents(params.googleClient, params.nowDate ?? new Date()));
+
+  const completedIds = new Set<string>(params.skipTaskIds ?? []);
+  const deletedIds = new Set<string>(params.skipEventIds ?? []);
+
+  for (const closedText of params.closedTaskTexts) {
+    const closedAction = extractActionCategory(closedText);
+    const closedDueYmd = extractDueDateYmd(closedText);
+
+    // 1. Match & complete Google Tasks
+    if (params.googleClient.completeTask) {
+      for (const gt of openGoogleTasks) {
+        if (completedIds.has(gt.id)) continue;
+        const fromSamePage = pageSyncTaskIds.has(gt.id);
+        const minRatio = fromSamePage ? 0.45 : 0.55;
+        if (!isStrongStemMatch(closedText, gt.title, minRatio)) continue;
+
+        try {
+          const ok = await params.googleClient.completeTask({
+            listId: gt.listId,
+            taskId: gt.id,
+          });
+          if (ok) {
+            completedIds.add(gt.id);
+            googleTasksCompleted.push({
+              id: gt.id,
+              listId: gt.listId,
+              title: gt.title,
+              reason: `Domknięto na podstawie zadania: „${closedText.slice(0, 60)}”`,
+            });
+            resolvedSyncIds.push({ id: gt.id, status: "ukończono" });
+          }
+        } catch (err) {
+          console.warn(
+            `[taskReconciler] Failed to complete Google Task ${gt.id}:`,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
+    }
+
+    // 2. Match & delete obsolete Google Calendar reminder events (carefully avoiding future visits)
+    if (params.googleClient.deleteCalendarEvent) {
+      for (const ev of upcomingEvents) {
+        if (deletedIds.has(ev.id)) continue;
+        const evAction = extractActionCategory(ev.summary);
+        if (closedAction !== "other" && evAction !== "other" && closedAction !== evAction) {
+          continue;
+        }
+        const evDateYmd = ev.start.slice(0, 10);
+        if (closedDueYmd && evDateYmd && closedDueYmd !== evDateYmd) {
+          continue;
+        }
+
+        const fromSamePage = pageSyncEventIds.has(ev.id);
+        const minRatio = fromSamePage ? 0.45 : 0.6;
+        if (!isStrongStemMatch(closedText, ev.summary, minRatio)) continue;
+
+        try {
+          const ok = await params.googleClient.deleteCalendarEvent({ eventId: ev.id });
+          if (ok) {
+            deletedIds.add(ev.id);
+            calendarEventsDeleted.push({
+              id: ev.id,
+              summary: ev.summary,
+              reason: `Usunięto wydarzenie dla ukończonego zadania: „${closedText.slice(0, 60)}”`,
+            });
+            resolvedSyncIds.push({ id: ev.id, status: "usunięto" });
+          }
+        } catch (err) {
+          console.warn(
+            `[taskReconciler] Failed to delete Google Calendar event ${ev.id}:`,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
+    }
+  }
+
+  return { googleTasksCompleted, calendarEventsDeleted, resolvedSyncIds };
+}
+
 export async function matchTasksWithEvidenceGemini(input: {
   noteDate: string;
   openTasks: Array<{ sourcePath: string; text: string }>;
   evidenceText: string;
-}): Promise<{ summary: string; closures: EvidenceClosureProposal[] }> {
+  openGoogleTasks?: Array<{
+    id: string;
+    listId: string;
+    listTitle: string;
+    title: string;
+  }>;
+  upcomingCalendarEvents?: Array<{
+    id: string;
+    summary: string;
+    start: string;
+    description?: string;
+  }>;
+}): Promise<{
+  summary: string;
+  closures: EvidenceClosureProposal[];
+  googleTaskCompletions?: GoogleTaskCompletionProposal[];
+  calendarDeletions?: CalendarDeletionProposal[];
+}> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error("Missing GEMINI_API_KEY for TaskReconciler");
@@ -288,23 +677,50 @@ export async function matchTasksWithEvidenceGemini(input: {
     .map((t) => `- [${t.sourcePath}] ${t.text}`)
     .join("\n");
 
+  const googleTasksBlock =
+    input.openGoogleTasks && input.openGoogleTasks.length > 0
+      ? input.openGoogleTasks
+          .map((t) => `- [listId:${t.listId} | taskId:${t.id}] (${t.listTitle}) ${t.title}`)
+          .join("\n")
+      : "(brak)";
+
+  const calendarBlock =
+    input.upcomingCalendarEvents && input.upcomingCalendarEvents.length > 0
+      ? input.upcomingCalendarEvents
+          .map(
+            (ev) =>
+              `- [eventId:${ev.id}] ${ev.start} — ${ev.summary}${
+                ev.description ? ` | ${ev.description.replace(/\s+/g, " ").slice(0, 120)}` : ""
+              }`,
+          )
+          .join("\n")
+      : "(brak)";
+
   const prompt = [
-    "Jesteś Agentem Zamykaczem Zadań (Task Reconciler) w bazie wiedzy Obsidian Foxie Notes.",
+    "Jesteś Agentem Zamykaczem Zadań (Task Reconciler) w bazie wiedzy Obsidian Foxie Notes + Google Workspace.",
     `Dzisiejsza data: ${input.noteDate}.`,
     "",
-    "Otrzymujesz listę otwartych zadań `- [ ]` oraz materiał dowodowy z ostatnich commitów, `wiki/log.md`, `status.md`, list ukończonych zadań `[x]` oraz ostatnich dniówek.",
-    "Twoje zadanie: wskaż WYŁĄCZNIE te otwarte zadania, dla których w materiale dowodowym istnieje jednoznaczny, konkretny dowód wykonania, wdrożenia albo zastąpienia (pewność >= 0.85).",
+    "Otrzymujesz listę otwartych zadań `- [ ]` z wiki, otwarte zadania z Google Tasks, nadchodzące wydarzenia z Google Calendar oraz materiał dowodowy (ostatnie commity, `wiki/log.md`, `status.md`, treść stron tematycznych np. `toyota.md`, dniówki).",
+    "Twoje zadanie: wskaż WSZYSTKIE otwarte zadania wiki (`closures`), otwarte zadania Google Tasks (`googleTaskCompletions`) ORAZ nieaktualne przypomnienia/wydarzenia w Google Calendar (`calendarDeletions`), dla których w materiale dowodowym istnieje jednoznaczny dowód, że dana sprawa została już wykonana, załatwiona albo odwołana (pewność >= 0.85).",
     "",
     "ZASADY BEZWZGLĘDNE:",
-    "1. NIGDY nie zgaduj i nie zamykaj bieżących zadań osobistych bez wyraźnego dowodu w tekście.",
-    "2. W `sourcePath` oraz `text` zwracaj DOKŁADNĄ ścieżkę i DOKŁADNY tekst zadania z listy otwartych zadań.",
-    "3. Jeśli żadne otwarte zadanie nie ma jednoznacznego dowodu wykonania, zwróć `closures: []`.",
+    "1. NIGDY nie zgaduj i nie zamykaj spraw osobistych bez wyraźnego dowodu w materiale dowodowym.",
+    "2. Jeśli notatka potwierdza wykonanie kroku przygotowawczego (np. 'Zadzwoniono do Toyoty i umówiono wizytę serwisową na następną środę na 8:30'), zamknij WSZYSTKIE zadania i wydarzenia dotyczące tego wykonanego telefonu ('Zadzwonić do Toyota Carter Gdańsk o 15:00', Google Task 'Zadzwonić do Toyota...', wydarzenie Kalendarza 'Telefon do Toyota Carter Gdańsk'), ale ZACHOWAJ nowe przyszłe wydarzenie ('Wizyta w Toyocie' w środę)!",
+    "3. W `sourcePath` oraz `text` zwracaj DOKŁADNĄ ścieżkę i DOKŁADNY tekst zadania z listy otwartych zadań wiki.",
+    "4. W `googleTaskCompletions` i `calendarDeletions` zwracaj DOKŁADNE identyfikatory `listId`/`taskId` oraz `eventId` z list poniżej.",
+    "5. Jeśli nic nie kwalifikuje się do zamknięcia, zwróć puste tablice.",
     "",
-    "OTWARTE ZADANIA:",
+    "OTWARTE ZADANIA WIKI:",
     tasksBlock || "(brak)",
     "",
+    "OTWARTE ZADANIA GOOGLE TASKS:",
+    googleTasksBlock,
+    "",
+    "WYDARZENIA GOOGLE CALENDAR:",
+    calendarBlock,
+    "",
     "MATERIAŁ DOWODOWY:",
-    input.evidenceText.slice(0, 14000) || "(brak)",
+    input.evidenceText.slice(0, 16000) || "(brak)",
     "",
     "Zwróć WYŁĄCZNIE poprawny obiekt JSON:",
     "{",
@@ -313,6 +729,23 @@ export async function matchTasksWithEvidenceGemini(input: {
     "    {",
     '      "sourcePath": "wiki/...",',
     '      "text": "dokładny tekst zadania",',
+    '      "confidence": 0.95,',
+    '      "reason": "krótki dowód po polsku"',
+    "    }",
+    "  ],",
+    '  "googleTaskCompletions": [',
+    "    {",
+    '      "listId": "@default",',
+    '      "taskId": "dokładne taskId",',
+    '      "title": "tytuł zadania",',
+    '      "confidence": 0.95,',
+    '      "reason": "krótki dowód po polsku"',
+    "    }",
+    "  ],",
+    '  "calendarDeletions": [',
+    "    {",
+    '      "eventId": "dokładne eventId",',
+    '      "summary": "tytuł wydarzenia",',
     '      "confidence": 0.95,',
     '      "reason": "krótki dowód po polsku"',
     "    }",
@@ -337,6 +770,8 @@ export async function matchTasksWithEvidenceGemini(input: {
   const parsed = JSON.parse(stripJsonFences(response?.text ?? "{}")) as {
     summary?: unknown;
     closures?: unknown;
+    googleTaskCompletions?: unknown;
+    calendarDeletions?: unknown;
   };
 
   const closures: EvidenceClosureProposal[] = [];
@@ -360,12 +795,57 @@ export async function matchTasksWithEvidenceGemini(input: {
     }
   }
 
+  const googleTaskCompletions: GoogleTaskCompletionProposal[] = [];
+  if (Array.isArray(parsed.googleTaskCompletions)) {
+    for (const raw of parsed.googleTaskCompletions) {
+      if (!raw || typeof raw !== "object") continue;
+      const obj = raw as Record<string, unknown>;
+      const listId = typeof obj.listId === "string" ? obj.listId.trim() : "@default";
+      const taskId = typeof obj.taskId === "string" ? obj.taskId.trim() : "";
+      const title = typeof obj.title === "string" ? obj.title.trim() : undefined;
+      const confidence =
+        typeof obj.confidence === "number" && Number.isFinite(obj.confidence)
+          ? obj.confidence
+          : 0;
+      const reason =
+        typeof obj.reason === "string" && obj.reason.trim()
+          ? obj.reason.trim()
+          : "Potwierdzone przez materiał dowodowy.";
+      if (taskId) {
+        googleTaskCompletions.push({ listId, taskId, title, confidence, reason });
+      }
+    }
+  }
+
+  const calendarDeletions: CalendarDeletionProposal[] = [];
+  if (Array.isArray(parsed.calendarDeletions)) {
+    for (const raw of parsed.calendarDeletions) {
+      if (!raw || typeof raw !== "object") continue;
+      const obj = raw as Record<string, unknown>;
+      const eventId = typeof obj.eventId === "string" ? obj.eventId.trim() : "";
+      const summary = typeof obj.summary === "string" ? obj.summary.trim() : undefined;
+      const confidence =
+        typeof obj.confidence === "number" && Number.isFinite(obj.confidence)
+          ? obj.confidence
+          : 0;
+      const reason =
+        typeof obj.reason === "string" && obj.reason.trim()
+          ? obj.reason.trim()
+          : "Potwierdzone przez materiał dowodowy.";
+      if (eventId) {
+        calendarDeletions.push({ eventId, summary, confidence, reason });
+      }
+    }
+  }
+
   return {
     summary:
       typeof parsed.summary === "string" && parsed.summary.trim()
         ? parsed.summary.trim()
         : "Przejrzano otwarte zadania pod kątem dowodów ukończenia.",
     closures,
+    googleTaskCompletions,
+    calendarDeletions,
   };
 }
 
@@ -374,6 +854,8 @@ export function prependReconcilerLogMarkdown(params: {
   dateStr: string;
   updatedAtIso: string;
   closedTasks: readonly ClosedTaskRecord[];
+  googleTasksCompleted?: ReadonlyArray<{ id: string; title: string }>;
+  calendarEventsDeleted?: ReadonlyArray<{ id: string; summary: string }>;
 }): string {
   const base = (
     params.existingLogMarkdown ??
@@ -407,7 +889,23 @@ tags: [log]
     .join(", ");
   const extra = params.closedTasks.length > 3 ? ` (+${params.closedTasks.length - 3})` : "";
 
-  const line = `- **Agent Reconciler (\`reconciler\`):** Automatycznie zamknięto ${params.closedTasks.length} zadań (${preview}${extra}; strony: ${uniqueSlugs}).`;
+  const googleParts: string[] = [];
+  if (params.googleTasksCompleted && params.googleTasksCompleted.length > 0) {
+    googleParts.push(`Google Tasks ukończono: ${params.googleTasksCompleted.length}`);
+  }
+  if (params.calendarEventsDeleted && params.calendarEventsDeleted.length > 0) {
+    googleParts.push(
+      `Kalendarz usunięto: ${params.calendarEventsDeleted.map((e) => `„${e.summary}”`).join(", ")}`,
+    );
+  }
+  const googleSuffix = googleParts.length > 0 ? `; ${googleParts.join(", ")}` : "";
+
+  const summaryCore =
+    params.closedTasks.length > 0
+      ? `Automatycznie zamknięto ${params.closedTasks.length} zadań (${preview}${extra}${uniqueSlugs ? `; strony: ${uniqueSlugs}` : ""}${googleSuffix}).`
+      : `Uporządkowano Google Workspace (${googleParts.join(", ")}).`;
+
+  const line = `- **Agent Reconciler (\`reconciler\`):** ${summaryCore}`;
   const dayHeading = `## ${params.dateStr}`;
 
   if (withTimestamp.includes(dayHeading)) {
@@ -443,9 +941,9 @@ function buildEvidenceFingerprint(
       (item): item is { sha: string; rel: string } =>
         Boolean(
           item.rel &&
-            (item.rel === "wiki/log.md" ||
-              item.rel.startsWith("wiki/projekty/foxie-notes/") ||
-              item.rel.startsWith("wiki/dziennik/")),
+            item.rel.startsWith("wiki/") &&
+            item.rel !== "wiki/index.md" &&
+            !/(^|\/)research\.md$/i.test(item.rel),
         ),
     )
     .sort((a, b) => a.rel.localeCompare(b.rel));
@@ -457,10 +955,34 @@ function buildEvidenceFingerprint(
   return hash.digest("hex");
 }
 
+function extractPageBodyForEvidence(markdown: string): string {
+  const { body } = parseFrontmatter(markdown);
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const kept: string[] = [];
+  let skipSection = false;
+
+  for (const line of lines) {
+    const h2 = line.match(/^##\s+(.+)$/);
+    if (h2) {
+      const heading = h2[1].trim().toLowerCase();
+      skipSection =
+        heading === "źródła" ||
+        heading === "zrodla" ||
+        heading === "synchronizacja google";
+    }
+    if (!skipSection) {
+      kept.push(line);
+    }
+  }
+
+  return kept.join("\n").trim().slice(0, 3500);
+}
+
 function buildEvidenceText(params: {
   callerEvidence?: string;
   logMd: string | null;
   evidenceFiles: Array<{ relPath: string; content: string }>;
+  topicContextFiles?: Array<{ relPath: string; content: string }>;
 }): string {
   const parts: string[] = [];
 
@@ -471,6 +993,13 @@ function buildEvidenceText(params: {
   if (params.logMd) {
     const topLog = params.logMd.replace(/\r\n/g, "\n").split("\n").slice(0, 120).join("\n");
     parts.push("=== OSTATNIE WPISY wiki/log.md ===", topLog);
+  }
+
+  for (const topic of params.topicContextFiles ?? []) {
+    const body = extractPageBodyForEvidence(topic.content);
+    if (body) {
+      parts.push(`=== TREŚĆ STRONY ${topic.relPath} ===`, body);
+    }
   }
 
   for (const file of params.evidenceFiles) {
@@ -538,13 +1067,23 @@ export async function runTaskReconcilerAgent(params: {
       new Set([...reconcilablePaths, ...evidenceRelPaths]),
     );
 
-    const [logMd, ...fetchedEntries] = await Promise.all([
-      params.vaultClient.fetchFile(logRepoPath),
-      ...uniqueFetchRelPaths.map(async (rel) => ({
-        rel,
-        content: await params.vaultClient.fetchFile(joinRepoPath(params.vaultPrefix, rel)),
-      })),
-    ]);
+    const [logMd, googleTasksResult, upcomingCalendarEvents, ...fetchedEntries] =
+      await Promise.all([
+        params.vaultClient.fetchFile(logRepoPath),
+        !params.skipGoogle
+          ? fetchAllGoogleTasks(params.googleClient)
+          : Promise.resolve({ openTasks: [], completedTasks: [] }),
+        !params.skipGoogle
+          ? fetchUpcomingCalendarEvents(params.googleClient, nowDate)
+          : Promise.resolve([]),
+        ...uniqueFetchRelPaths.map(async (rel) => ({
+          rel,
+          content: await params.vaultClient.fetchFile(joinRepoPath(params.vaultPrefix, rel)),
+        })),
+      ]);
+
+    const { openTasks: openGoogleTasks, completedTasks: completedGoogleTasks } =
+      googleTasksResult;
 
     const filesByRelPath = new Map<string, string>();
     for (const entry of fetchedEntries) {
@@ -555,9 +1094,13 @@ export async function runTaskReconcilerAgent(params: {
 
     // Extract open tasks from reconcilable files
     const openTasks: OpenVaultTaskCandidate[] = [];
+    const pagesWithActiveSync = new Set<string>();
     for (const relPath of reconcilablePaths) {
       const md = filesByRelPath.get(relPath);
       if (!md) continue;
+      if (parseGoogleSyncEntries(md).length > 0) {
+        pagesWithActiveSync.add(relPath);
+      }
       const extracted = extractTasksFromMarkdown({
         markdown: md,
         sourcePath: joinRepoPath(params.vaultPrefix, relPath),
@@ -574,7 +1117,11 @@ export async function runTaskReconcilerAgent(params: {
       }
     }
 
-    if (openTasks.length === 0) {
+    if (
+      openTasks.length === 0 &&
+      openGoogleTasks.length === 0 &&
+      upcomingCalendarEvents.length === 0
+    ) {
       return {
         status: "skipped",
         summary: "Brak otwartych zadań do uporządkowania.",
@@ -603,13 +1150,12 @@ export async function runTaskReconcilerAgent(params: {
       });
     }
 
-    // Layer 2: Google Tasks two-way sync
+    // Layer 2: Google Tasks two-way sync (completed in Google -> close in Obsidian)
     if (!params.skipGoogle) {
       const remainingAfterDet = openTasks.filter(
         (t) => !seenKeys.has(`${t.sourcePath}\n${t.text}`),
       );
-      const completedGoogle = await fetchCompletedGoogleTasks(params.googleClient);
-      for (const c of matchCompletedGoogleTasks(remainingAfterDet, completedGoogle)) {
+      for (const c of matchCompletedGoogleTasks(remainingAfterDet, completedGoogleTasks)) {
         addClosure({
           sourcePath: c.relPath,
           text: c.text,
@@ -619,7 +1165,7 @@ export async function runTaskReconcilerAgent(params: {
       }
     }
 
-    // Layer 3: Evidence-based LLM reconciler
+    // Layer 3: Evidence-based LLM reconciler (wiki + Google Tasks + Google Calendar)
     const fingerprint = buildEvidenceFingerprint(treeEntries, params.vaultPrefix);
     let shouldRunLlm = !params.skipLlm;
     if (shouldRunLlm && params.skipLlmIfUnchanged && params.store && !params.evidence?.trim()) {
@@ -630,11 +1176,29 @@ export async function runTaskReconcilerAgent(params: {
     }
 
     let llmSummary = "";
+    const plannedGoogleCompletions: GoogleTaskCompletionProposal[] = [];
+    const plannedCalendarDeletions: CalendarDeletionProposal[] = [];
+
     const remainingOpen = openTasks.filter(
       (t) => !seenKeys.has(`${t.sourcePath}\n${t.text}`),
     );
-    if (shouldRunLlm && remainingOpen.length > 0) {
+    const hasTargetsForLlm =
+      remainingOpen.length > 0 ||
+      (!params.skipGoogle &&
+        (openGoogleTasks.length > 0 || upcomingCalendarEvents.length > 0));
+
+    if (shouldRunLlm && hasTargetsForLlm) {
       const evidenceFiles = evidenceRelPaths
+        .map((rel) => ({ relPath: rel, content: filesByRelPath.get(rel) }))
+        .filter((item): item is { relPath: string; content: string } => Boolean(item.content));
+
+      const pagesWithOpenTasks = new Set(remainingOpen.map((t) => t.sourcePath));
+      const topicContextPaths = reconcilablePaths.filter(
+        (rel) =>
+          (pagesWithOpenTasks.has(rel) || pagesWithActiveSync.has(rel)) &&
+          !evidenceRelPaths.includes(rel),
+      );
+      const topicContextFiles = topicContextPaths
         .map((rel) => ({ relPath: rel, content: filesByRelPath.get(rel) }))
         .filter((item): item is { relPath: string; content: string } => Boolean(item.content));
 
@@ -642,6 +1206,7 @@ export async function runTaskReconcilerAgent(params: {
         callerEvidence: params.evidence,
         logMd,
         evidenceFiles,
+        topicContextFiles,
       });
 
       const llmRes = await matchFn({
@@ -651,6 +1216,26 @@ export async function runTaskReconcilerAgent(params: {
           text: t.text,
         })),
         evidenceText,
+        ...(openGoogleTasks.length > 0
+          ? {
+              openGoogleTasks: openGoogleTasks.map((gt) => ({
+                id: gt.id,
+                listId: gt.listId,
+                listTitle: gt.listTitle,
+                title: gt.title,
+              })),
+            }
+          : {}),
+        ...(upcomingCalendarEvents.length > 0
+          ? {
+              upcomingCalendarEvents: upcomingCalendarEvents.map((ev) => ({
+                id: ev.id,
+                summary: ev.summary,
+                start: ev.start,
+                ...(ev.description ? { description: ev.description } : {}),
+              })),
+            }
+          : {}),
       });
       llmSummary = llmRes.summary;
 
@@ -660,7 +1245,8 @@ export async function runTaskReconcilerAgent(params: {
 
       for (const proposal of llmRes.closures) {
         if (proposal.confidence < MIN_EVIDENCE_CONFIDENCE) continue;
-        const rel = extractVaultRelativePath(proposal.sourcePath, params.vaultPrefix) ?? proposal.sourcePath;
+        const rel =
+          extractVaultRelativePath(proposal.sourcePath, params.vaultPrefix) ?? proposal.sourcePath;
         if (!isReconcilableWikiPath(rel)) continue;
         const cleanProposalText = cleanTaskLineText(proposal.text).cleanText;
         if (!openTaskSet.has(`${rel}\n${cleanProposalText}`)) continue;
@@ -672,9 +1258,32 @@ export async function runTaskReconcilerAgent(params: {
           via: "llm-evidence",
         });
       }
+
+      const openGoogleById = new Map(openGoogleTasks.map((gt) => [gt.id, gt]));
+      for (const gp of llmRes.googleTaskCompletions ?? []) {
+        if (gp.confidence < MIN_EVIDENCE_CONFIDENCE) continue;
+        const existing = openGoogleById.get(gp.taskId);
+        if (!existing) continue;
+        plannedGoogleCompletions.push({
+          ...gp,
+          listId: existing.listId,
+          title: existing.title,
+        });
+      }
+
+      const upcomingEventById = new Map(upcomingCalendarEvents.map((ev) => [ev.id, ev]));
+      for (const cp of llmRes.calendarDeletions ?? []) {
+        if (cp.confidence < MIN_EVIDENCE_CONFIDENCE) continue;
+        const existing = upcomingEventById.get(cp.eventId);
+        if (!existing) continue;
+        plannedCalendarDeletions.push({
+          ...cp,
+          summary: existing.summary,
+        });
+      }
     }
 
-    // Apply closures in-memory first to verify actual diffs
+    // Apply wiki closures in-memory first to verify actual diffs
     const updatedFiles = new Map<string, string>();
     const appliedClosures: ClosedTaskRecord[] = [];
 
@@ -695,22 +1304,161 @@ export async function runTaskReconcilerAgent(params: {
       }
     }
 
-    const filesUpdated = Array.from(updatedFiles.keys()).sort();
-
+    // Preview mode for dryRun
     if (params.dryRun) {
+      const filesUpdated = Array.from(updatedFiles.keys()).sort();
+      const hasChanges =
+        appliedClosures.length > 0 ||
+        plannedGoogleCompletions.length > 0 ||
+        plannedCalendarDeletions.length > 0;
       return {
-        status: appliedClosures.length > 0 ? "executed" : "skipped",
-        summary:
-          appliedClosures.length > 0
-            ? `Podgląd: znaleziono ${appliedClosures.length} zadań do zamknięcia.`
-            : "Brak zadań do automatycznego zamknięcia.",
+        status: hasChanges ? "executed" : "skipped",
+        summary: hasChanges
+          ? `Podgląd: ${appliedClosures.length} wiki, ${plannedGoogleCompletions.length} Google Tasks, ${plannedCalendarDeletions.length} Kalendarz.`
+          : "Brak zadań do automatycznego zamknięcia.",
         closedTasks: appliedClosures,
         filesUpdated,
-        ...(appliedClosures.length === 0 ? { reason: "no_completed_tasks_found" } : {}),
+        ...(plannedGoogleCompletions.length > 0
+          ? {
+              googleTasksCompleted: plannedGoogleCompletions.map((g) => ({
+                id: g.taskId,
+                listId: g.listId,
+                title: g.title ?? g.taskId,
+                reason: g.reason,
+              })),
+            }
+          : {}),
+        ...(plannedCalendarDeletions.length > 0
+          ? {
+              calendarEventsDeleted: plannedCalendarDeletions.map((c) => ({
+                id: c.eventId,
+                summary: c.summary ?? c.eventId,
+                reason: c.reason,
+              })),
+            }
+          : {}),
+        ...(!hasChanges ? { reason: "no_completed_tasks_found" } : {}),
       };
     }
 
-    if (appliedClosures.length === 0) {
+    // Execute Google Workspace cleanup (explicit LLM proposals + deterministic match on closed wiki tasks)
+    const googleTasksCompleted: Array<{
+      id: string;
+      listId: string;
+      title: string;
+      reason?: string;
+    }> = [];
+    const calendarEventsDeleted: Array<{
+      id: string;
+      summary: string;
+      reason?: string;
+    }> = [];
+    const resolvedSyncIds: Array<{ id: string; status: "usunięto" | "ukończono" }> = [];
+    const completedTaskIds = new Set<string>();
+    const deletedEventIds = new Set<string>();
+
+    if (!params.skipGoogle && params.googleClient?.isConfigured()) {
+      if (params.googleClient.completeTask) {
+        for (const gp of plannedGoogleCompletions) {
+          if (completedTaskIds.has(gp.taskId)) continue;
+          try {
+            const ok = await params.googleClient.completeTask({
+              listId: gp.listId,
+              taskId: gp.taskId,
+            });
+            if (ok) {
+              completedTaskIds.add(gp.taskId);
+              googleTasksCompleted.push({
+                id: gp.taskId,
+                listId: gp.listId,
+                title: gp.title ?? gp.taskId,
+                reason: gp.reason,
+              });
+              resolvedSyncIds.push({ id: gp.taskId, status: "ukończono" });
+            }
+          } catch (err) {
+            console.warn(
+              `[taskReconciler] Google Task complete failed (${gp.taskId}):`,
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+        }
+      }
+
+      if (params.googleClient.deleteCalendarEvent) {
+        for (const cp of plannedCalendarDeletions) {
+          if (deletedEventIds.has(cp.eventId)) continue;
+          try {
+            const ok = await params.googleClient.deleteCalendarEvent({
+              eventId: cp.eventId,
+            });
+            if (ok) {
+              deletedEventIds.add(cp.eventId);
+              calendarEventsDeleted.push({
+                id: cp.eventId,
+                summary: cp.summary ?? cp.eventId,
+                reason: cp.reason,
+              });
+              resolvedSyncIds.push({ id: cp.eventId, status: "usunięto" });
+            }
+          } catch (err) {
+            console.warn(
+              `[taskReconciler] Google Calendar delete failed (${cp.eventId}):`,
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+        }
+      }
+
+      if (appliedClosures.length > 0) {
+        const affectedMds = Array.from(
+          new Set(
+            appliedClosures
+              .map((c) => updatedFiles.get(c.sourcePath) ?? filesByRelPath.get(c.sourcePath))
+              .filter((md): md is string => Boolean(md)),
+          ),
+        );
+        const detGoogle = await cleanupGoogleForClosedTasks({
+          closedTaskTexts: appliedClosures.map((c) => c.text),
+          pageMarkdowns: affectedMds,
+          googleClient: params.googleClient,
+          openGoogleTasks,
+          upcomingCalendarEvents,
+          skipTaskIds: completedTaskIds,
+          skipEventIds: deletedEventIds,
+          nowDate,
+        });
+        googleTasksCompleted.push(...detGoogle.googleTasksCompleted);
+        calendarEventsDeleted.push(...detGoogle.calendarEventsDeleted);
+        resolvedSyncIds.push(...detGoogle.resolvedSyncIds);
+      }
+    }
+
+    // Strike through resolved IDs in ## Synchronizacja Google across reconcilable pages
+    if (resolvedSyncIds.length > 0) {
+      for (const rel of reconcilablePaths) {
+        const currentMd = updatedFiles.get(rel) ?? filesByRelPath.get(rel);
+        if (!currentMd) continue;
+        const marked = markGoogleSyncIdsResolved({
+          markdown: currentMd,
+          resolved: resolvedSyncIds,
+          dateStr: noteDate,
+          updatedAtIso: nowIso,
+        });
+        if (marked.changed) {
+          updatedFiles.set(rel, marked.markdown);
+        }
+      }
+    }
+
+    const filesUpdated = Array.from(updatedFiles.keys()).sort();
+    const hasAnyChange =
+      appliedClosures.length > 0 ||
+      googleTasksCompleted.length > 0 ||
+      calendarEventsDeleted.length > 0 ||
+      filesUpdated.length > 0;
+
+    if (!hasAnyChange) {
       if (params.store) {
         await params.store.saveReconcilerState({
           lastRunAt: nowIso,
@@ -727,23 +1475,33 @@ export async function runTaskReconcilerAgent(params: {
       };
     }
 
-    const nextLogMd = prependReconcilerLogMarkdown({
-      existingLogMarkdown: logMd,
-      dateStr: noteDate,
-      updatedAtIso: nowIso,
-      closedTasks: appliedClosures,
-    });
-
     const changes: AtomicFileChange[] = filesUpdated.map((rel) => ({
       path: joinRepoPath(params.vaultPrefix, rel),
       content: updatedFiles.get(rel)!,
     }));
-    changes.push({ path: logRepoPath, content: nextLogMd });
 
-    const { commitSha } = await params.vaultClient.commitAtomicChanges({
-      commitMessage: `agent(reconciler): closed ${appliedClosures.length} completed task(s)`,
-      changes,
-    });
+    let commitSha: string | undefined;
+    if (changes.length > 0 || appliedClosures.length > 0 || googleTasksCompleted.length > 0 || calendarEventsDeleted.length > 0) {
+      const nextLogMd = prependReconcilerLogMarkdown({
+        existingLogMarkdown: logMd,
+        dateStr: noteDate,
+        updatedAtIso: nowIso,
+        closedTasks: appliedClosures,
+        googleTasksCompleted,
+        calendarEventsDeleted,
+      });
+      changes.push({ path: logRepoPath, content: nextLogMd });
+
+      const googleSuffix =
+        googleTasksCompleted.length > 0 || calendarEventsDeleted.length > 0
+          ? `, googleTasks=${googleTasksCompleted.length}, calendarDeleted=${calendarEventsDeleted.length}`
+          : "";
+      const commitRes = await params.vaultClient.commitAtomicChanges({
+        commitMessage: `agent(reconciler): closed ${appliedClosures.length} completed task(s)${googleSuffix}`,
+        changes,
+      });
+      commitSha = commitRes.commitSha;
+    }
 
     if (params.store) {
       for (const rel of filesUpdated) {
@@ -772,20 +1530,22 @@ export async function runTaskReconcilerAgent(params: {
       await params.store.saveReconcilerState({
         lastRunAt: nowIso,
         lastHeadSha: nextFingerprint,
-        lastClosedCount: appliedClosures.length,
+        lastClosedCount: appliedClosures.length + googleTasksCompleted.length + calendarEventsDeleted.length,
       });
     }
 
     const summary =
       llmSummary ||
-      `Automatycznie zamknięto ${appliedClosures.length} ukończonych zadań.`;
+      `Zamknięto ${appliedClosures.length} zadań wiki, ${googleTasksCompleted.length} Google Tasks i usunięto ${calendarEventsDeleted.length} z Kalendarza.`;
 
     return {
       status: "executed",
       summary,
       closedTasks: appliedClosures,
       filesUpdated,
-      commitSha,
+      ...(googleTasksCompleted.length > 0 ? { googleTasksCompleted } : {}),
+      ...(calendarEventsDeleted.length > 0 ? { calendarEventsDeleted } : {}),
+      ...(commitSha ? { commitSha } : {}),
     };
   } catch (err) {
     const message =

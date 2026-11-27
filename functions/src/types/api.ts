@@ -145,6 +145,17 @@ export interface OrganizeInboxResult {
   research?: ResearchRunResult;
   planning?: PlanningRunResult;
   vaultCommand?: VaultCommandRunResult;
+  googleTasksCompleted?: Array<{
+    id: string;
+    listId: string;
+    title: string;
+    reason?: string;
+  }>;
+  calendarEventsDeleted?: Array<{
+    id: string;
+    summary: string;
+    reason?: string;
+  }>;
   reason?: string;
 }
 
@@ -196,6 +207,17 @@ export interface TaskReconcilerRunResult {
   summary: string;
   closedTasks: ClosedTaskRecord[];
   filesUpdated: string[];
+  googleTasksCompleted?: Array<{
+    id: string;
+    listId: string;
+    title: string;
+    reason?: string;
+  }>;
+  calendarEventsDeleted?: Array<{
+    id: string;
+    summary: string;
+    reason?: string;
+  }>;
   commitSha?: string;
   reason?: string;
 }

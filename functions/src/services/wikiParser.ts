@@ -276,7 +276,8 @@ export function toggleTaskInMarkdown(params: {
   updatedAtIso?: string;
 }): { markdown: string; found: boolean; changed: boolean } {
   const normalized = params.markdown.replace(/\r\n/g, "\n");
-  const target = params.targetText.replace(/\s+/g, " ").trim();
+  const { cleanText: cleanedTarget } = cleanTaskLineText(params.targetText);
+  const target = cleanedTarget || params.targetText.replace(/\s+/g, " ").trim();
   const fmMatch = normalized.match(/^---\n[\s\S]*?\n---(?:\n|$)/);
   const fmBlock = fmMatch ? fmMatch[0] : "";
   const body = fmMatch ? normalized.slice(fmBlock.length) : normalized;

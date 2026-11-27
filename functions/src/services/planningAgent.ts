@@ -1,8 +1,9 @@
 import { GoogleGenAI } from "@google/genai";
-import type { PlanningRunResult } from "../types/api.js";
+import type { NoteIntent, PlanningRunResult } from "../types/api.js";
 import { callGeminiWithFallback } from "./geminiRetry.js";
 import type { GitHubVaultClient } from "./github.js";
 import type { GoogleWorkspaceClient } from "./googleWorkspace.js";
+import { slugifyPolish } from "./markdown.js";
 
 export const CALENDAR_CONFIDENCE_THRESHOLD = 0.75;
 
@@ -58,6 +59,7 @@ export type ExtractPlanFn = (params: {
   nowIso: string;
   existingListNames: string[];
   enrichment?: ActionableEnrichment;
+  intent?: NoteIntent;
 }) => Promise<PlanningDecision>;
 
 function stripCodeFences(raw: string): string {
@@ -218,12 +220,116 @@ ${params.noteMarkdown}
   }
 }
 
+const STEM_STOPWORDS = new Set([
+  "w",
+  "we",
+  "na",
+  "do",
+  "od",
+  "po",
+  "za",
+  "z",
+  "ze",
+  "o",
+  "i",
+  "a",
+  "lub",
+  "oraz",
+  "dla",
+  "aby",
+  "zeby",
+  "sie",
+  "tel",
+  "godz",
+  "godziny",
+  "godzinie",
+  "dzis",
+  "dzisiaj",
+  "jutro",
+  "pojutrze",
+  "rano",
+  "wieczorem",
+  "poludnie",
+  "poniedzialek",
+  "wtorek",
+  "sroda",
+  "srode",
+  "czwartek",
+  "piatek",
+  "sobota",
+  "sobote",
+  "niedziela",
+  "niedziele",
+  "nastepna",
+  "nastepny",
+  "przyszly",
+  "przyszla",
+  "sprawie",
+  "temat",
+]);
+
+function extractActionStems(raw: string): string[] {
+  const cleaned = slugifyPolish(
+    raw
+      .replace(/@due\(\d{4}-\d{2}-\d{2}\)/gi, " ")
+      .replace(/#[A-Za-z0-9_\-ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]+/g, " ")
+      .replace(/\b\d{1,2}[:.]\d{2}\b/g, " "),
+  );
+  const tokens = cleaned
+    .split("-")
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 3 && !STEM_STOPWORDS.has(t));
+
+  return Array.from(new Set(tokens.map((t) => (t.length >= 5 ? t.slice(0, 5) : t))));
+}
+
+export function deduplicateTasksAgainstCalendarEvents(
+  events: readonly PlannedCalendarEvent[],
+  tasks: readonly PlannedTaskItem[],
+  intent?: NoteIntent,
+): PlannedTaskItem[] {
+  if (events.length === 0 || tasks.length === 0) {
+    return [...tasks];
+  }
+
+  return tasks.filter((task) => {
+    const taskStems = extractActionStems(task.title);
+    if (taskStems.length === 0) return true;
+
+    for (const ev of events) {
+      const summaryStems = new Set(extractActionStems(ev.summary));
+      const fullStems = new Set(extractActionStems(`${ev.summary} ${ev.description ?? ""}`));
+
+      const sharedWithSummary = taskStems.filter((s) => summaryStems.has(s)).length;
+      const sharedWithFull = taskStems.filter((s) => fullStems.has(s)).length;
+      const minSummary = Math.min(taskStems.length, summaryStems.size);
+      const ratioSummary = minSummary > 0 ? sharedWithSummary / minSummary : 0;
+
+      if (sharedWithSummary >= 2 || sharedWithFull >= 3) {
+        return false;
+      }
+      if (sharedWithSummary >= 1 && ratioSummary >= 0.45) {
+        return false;
+      }
+      if (
+        sharedWithSummary >= 1 &&
+        (intent === "plan-calendar" || (events.length === 1 && tasks.length === 1))
+      ) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+}
+
 export async function extractPlanWithGemini(params: {
   topicTitle: string;
   noteMarkdown: string;
   nowIso: string;
   existingListNames: string[];
   enrichment?: ActionableEnrichment;
+  intent?: NoteIntent;
 }): Promise<PlanningDecision> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
@@ -253,6 +359,7 @@ export async function extractPlanWithGemini(params: {
 Przekształcasz notatkę użytkownika na skonsolidowane, gotowe do wykonania wpisy w **Google Calendar**, **Google Tasks** oraz tematyczne **Google Listy** (np. "Lista zakupów", "Lista pakowania").
 
 BIEŻĄCA DATA I CZAS (strefa Europe/Warsaw): ${warsawContext}
+WYKRYTA INTENCJA NOTATKI: ${params.intent ?? "auto"}
 
 ISTNIEJĄCE LISTY GOOGLE TASKS UŻYTKOWNIKA:
 ${listsInfo}
@@ -263,19 +370,18 @@ TREŚĆ NOTATKI:
 ${params.noteMarkdown}
 \`\`\`
 
-ZASADY KRYTYCZNE (KONSOLIDACJA I GOTOWOŚĆ DO WYKONANIA):
-1. **JEDNO SKONSOLIDOWANE ZADANIE na sprawę:**
-   - NIGDY nie twórz osobnych meta-zadań typu "Znaleźć numer telefonu...", "Sprawdzić adres...", "Sprawdzić godziny otwarcia...".
-   - Użytkownik ma wyłącznie ZWALIDOWAĆ zebrane dane i WYKONAĆ czynność.
-   - Zamiast rozbijać na 2 zadania, utwórz **JEDNO** zadanie zawierające zebrany numer/adres w tytule lub bezpośrednio na początku \`notes\` (np. tytuł: \`"Zadzwonić do Toyota Carter Gdańsk o 15:00 — tel. +48 ..."\`, a w \`notes\`: numer telefonu, adres, godziny otwarcia i link do walidacji).
-   - Jeśli notatka zawiera prośbę typu "znajdź numer i przypomnij o 15:00 żeby zadzwonić", stwórz maksymalnie **1 wydarzenie** w \`calendarEvents\` (o 15:00, z adresem w \`location\` i numerem telefonu + źródłem w \`description\`) oraz **1 skonsolidowane zadanie** w \`tasks\` (bez osobnego zadania na szukanie numeru!).
-   - Jeśli dane z wyszukiwarki nie dają 100% pewności co do numeru/adresu, nadal utwórz JEDNO zadanie, a w \`notes\` dopisz: \`Uwaga: zweryfikuj numer w źródle przed wykonaniem.\`
+ZASADY KRYTYCZNE (ŚCISŁY PODZIAŁ: ALBO KALENDARZ, ALBO TODO):
+1. **Kalendarz (\`calendarEvents\`) i Todo (\`tasks\`) to DWA ODDZIELNE narzędzia — NIGDY nie dubluj tej samej sprawy w obu:**
+   - Jeśli sprawa ma **konkretną godzinę, termin spotkania, wizytę lub przypomnienie czasowe** (np. \`"dzisiaj o 15:00 zadzwonić"\`, \`"wizyta w środę o 8:30"\`, \`"przypomnij jutro o 9:30"\`), utwórz **WYŁĄCZNIE** wpis w \`calendarEvents\` (ze wszystkimi zebranymi danymi — numer telefonu, adres w \`location\`, link w \`description\`), a tablicę \`tasks\` zostaw **PUSTĄ** (\`[]\`)!
+   - Jeśli sprawa to **czynność do zrobienia bez konkretnej godziny** (np. \`"naprawić kran"\`, \`"wysłać dokumenty"\`, \`"odpisać na maila"\`), utwórz **WYŁĄCZNIE** jedno skonsolidowane zadanie w \`tasks\` (z ewentualnym \`dueDate\`), a tablicę \`calendarEvents\` zostaw **PUSTĄ** (\`[]\`)!
+   - NIGDY nie twórz osobnych meta-zadań typu \`"Znaleźć numer telefonu..."\`, \`"Sprawdzić adres..."\` — wszystkie znalezione fakty wpisz od razu do \`description\` wydarzenia lub \`notes\` zadania.
+   - Jeśli w jednej notatce są dwie zupełnie różne sprawy (np. wizyta o 12:00 + niezwiązane z nią zadanie bez godziny), każda trafia tylko do jednego właściwego miejsca.
 2. **calendarEvents**:
-   - Dodawaj TYLKO wtedy, gdy w notatce jest wyraźnie zaplanowane spotkanie, wizyta lub termin czasowy (np. "dzisiaj o 15:00", "w środę o 12:00", "jutro o 9:30").
+   - Dodawaj TYLKO wtedy, gdy w notatce jest wyraźnie zaplanowane spotkanie, wizyta lub przypomnienie o konkretnej godzinie (np. "dzisiaj o 15:00", "w środę o 8:30", "jutro o 9:30").
    - Ustaw \`confidence\` (0.0–1.0): >= 0.80 gdy data/godzina są jednoznaczne; <= 0.50 gdy to luźna myśl bez terminu.
    - Format \`startIso\` / \`endIso\`: pełny ISO z offsetem lokalnym (np. \`2026-11-27T15:00:00+01:00\`) lub \`YYYY-MM-DD\` dla \`allDay: true\`. Jeśli brak czasu trwania, przyjmij 60 minut.
 3. **tasks**:
-   - Konkretne, gotowe do wykonania zadania, z opcjonalnym \`dueDate\` (\`YYYY-MM-DD\`).
+   - Konkretne, gotowe do wykonania zadania bez stałej godziny w kalendarzu, z opcjonalnym \`dueDate\` (\`YYYY-MM-DD\`).
    - \`listName\` opcjonalne (puste lub \`"@default"\` dla głównej listy zadań).
 4. **listItems**:
    - Pozycje listowe (produkty na zakupy, lista rzeczy do spakowania), z konkretnym \`listName\` (np. \`"Lista zakupów"\` — reużywaj istniejącą nazwę listy jeśli pasuje!).
@@ -473,6 +579,7 @@ export async function runPlanningAgent(params: {
   noteMarkdown: string;
   sourcePath?: string;
   targetRepoPath?: string;
+  intent?: NoteIntent;
   googleClient: GoogleWorkspaceClient;
   vaultClient?: GitHubVaultClient;
   extractPlan?: ExtractPlanFn;
@@ -522,12 +629,18 @@ export async function runPlanningAgent(params: {
     nowIso,
     existingListNames,
     enrichment,
+    intent: params.intent,
   });
 
   const calendarEventsCreated: PlanningRunResult["calendarEventsCreated"] = [];
   const tasksCreated: PlanningRunResult["tasksCreated"] = [];
   const listItemsCreated: PlanningRunResult["listItemsCreated"] = [];
   let skippedLowConfidenceEvents = 0;
+
+  const validCalendarEvents: Array<{
+    raw: PlannedCalendarEvent;
+    times: { startIso: string; endIso: string; allDay: boolean };
+  }> = [];
 
   for (const ev of decision.calendarEvents) {
     if (ev.confidence < CALENDAR_CONFIDENCE_THRESHOLD) {
@@ -539,7 +652,14 @@ export async function runPlanningAgent(params: {
       skippedLowConfidenceEvents++;
       continue;
     }
+    if (params.intent === "todo" && decision.tasks.length > 0 && normalizedTimes.allDay) {
+      skippedLowConfidenceEvents++;
+      continue;
+    }
+    validCalendarEvents.push({ raw: ev, times: normalizedTimes });
+  }
 
+  for (const { raw: ev, times: normalizedTimes } of validCalendarEvents) {
     const description = appendEnrichmentFooter(
       ev.description ?? "",
       enrichment,
@@ -579,7 +699,13 @@ export async function runPlanningAgent(params: {
     return entry;
   }
 
-  for (const task of decision.tasks) {
+  const effectiveTasks = deduplicateTasksAgainstCalendarEvents(
+    validCalendarEvents.map((v) => v.raw),
+    decision.tasks,
+    params.intent,
+  );
+
+  for (const task of effectiveTasks) {
     const targetList = await resolveList(task.listName);
     const notes = appendEnrichmentFooter(
       task.notes ?? "",

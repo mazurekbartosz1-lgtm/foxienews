@@ -6,7 +6,11 @@ import test from "node:test";
 import { createApp } from "../app.js";
 import { createInMemoryVaultStore } from "../services/firestoreStore.js";
 import type { GitHubVaultClient } from "../services/github.js";
-import type { GoogleTaskItem, GoogleWorkspaceClient } from "../services/googleWorkspace.js";
+import type {
+  GoogleCalendarEventItem,
+  GoogleTaskItem,
+  GoogleWorkspaceClient,
+} from "../services/googleWorkspace.js";
 import { organizeInboxFile, type OrganizerDecision } from "../services/inboxOrganizer.js";
 import {
   findDeterministicClosures,
@@ -67,14 +71,24 @@ function createMockVault(initialFiles: Record<string, string>): {
   return { client, files, commits };
 }
 
-function createMockGoogle(completedTasks: GoogleTaskItem[]): GoogleWorkspaceClient {
+function createMockGoogle(
+  tasks: GoogleTaskItem[],
+  calendarEvents: GoogleCalendarEventItem[] = [],
+): GoogleWorkspaceClient & {
+  completedTaskIds: string[];
+  deletedEventIds: string[];
+} {
+  const completedTaskIds: string[] = [];
+  const deletedEventIds: string[] = [];
   return {
+    completedTaskIds,
+    deletedEventIds,
     isConfigured: () => true,
     async listTaskLists() {
       return [{ id: "@default", title: "Moje zadania" }];
     },
     async listTasks() {
-      return completedTasks;
+      return tasks;
     },
     async ensureTaskList(listName: string) {
       return { id: listName, title: listName, created: false };
@@ -82,8 +96,19 @@ function createMockGoogle(completedTasks: GoogleTaskItem[]): GoogleWorkspaceClie
     async createTask(params) {
       return { id: "t-1", title: params.title };
     },
+    async completeTask({ taskId }) {
+      completedTaskIds.push(taskId);
+      return true;
+    },
+    async listCalendarEvents() {
+      return calendarEvents;
+    },
     async createCalendarEvent(params) {
       return { id: "e-1", summary: params.summary };
+    },
+    async deleteCalendarEvent({ eventId }) {
+      deletedEventIds.push(eventId);
+      return true;
     },
   };
 }
@@ -501,6 +526,189 @@ test("GitHub docs(vault): webhook push triggers taskReconciler automatically wit
     const manualJson = (await manualRes.json()) as { ok: boolean; status: string };
     assert.equal(manualJson.ok, true);
     assert.equal(manualJson.status, "skipped");
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+  }
+});
+
+test("runTaskReconcilerAgent uses topic page body evidence to close wiki task, complete Google Task, delete obsolete Calendar event (preserving future visit), and strike through ## Synchronizacja Google", async () => {
+  const { client, files } = createMockVault({
+    "wiki/log.md": "---\ntitle: Log\nslug: log\n---\n\n# Log\n",
+    "wiki/obszary/auto/toyota.md": [
+      "---",
+      'title: "Toyota — Serwis i eksploatacja"',
+      "slug: obszary/auto/toyota",
+      "---",
+      "",
+      "# Toyota — Serwis i eksploatacja",
+      "",
+      "## Wizyta w serwisie",
+      "Zadzwoniono do Toyoty i umówiono wizytę serwisową na następną środę na godzinę 8:30.",
+      "",
+      "## Zadania",
+      "- [ ] Zadzwonić do Toyota Carter Gdańsk o 15:00 — tel. +48 58 340 22 22 (al. Grunwaldzka 260, Gdańsk) @due(2026-11-27) #auto",
+      "",
+      "## Synchronizacja Google",
+      "- Kalendarz (2026-11-27T07:27:45Z): **Telefon do Toyota Carter Gdańsk** (2026-11-27T15:00:00+01:00, id: `ev-call-1500`)",
+      "- Google Tasks (Moje zadania): **Zadzwonić do Toyota Carter Gdańsk — tel. +48 58 340 22 22** (@due(2026-11-27), id: `gt-call-1500`)",
+      "- Kalendarz (2026-11-27T13:53:01Z): **Wizyta w Toyocie** (2026-12-02T08:30:00+01:00, id: `ev-visit-wed`)",
+      "",
+    ].join("\n"),
+  });
+
+  const googleClient = createMockGoogle(
+    [
+      {
+        id: "gt-call-1500",
+        title: "Zadzwonić do Toyota Carter Gdańsk — tel. +48 58 340 22 22",
+        status: "needsAction",
+        listId: "@default",
+        listTitle: "Moje zadania",
+      },
+    ],
+    [
+      {
+        id: "ev-call-1500",
+        summary: "Telefon do Toyota Carter Gdańsk",
+        start: "2026-11-27T15:00:00+01:00",
+      },
+      {
+        id: "ev-visit-wed",
+        summary: "Wizyta w Toyocie",
+        start: "2026-12-02T08:30:00+01:00",
+      },
+    ],
+  );
+
+  let capturedEvidence = "";
+  const store = createInMemoryVaultStore();
+  const res = await runTaskReconcilerAgent({
+    vaultClient: client,
+    store,
+    googleClient,
+    now: () => new Date("2026-11-27T14:30:00Z"),
+    matchCompletedTasks: async (input) => {
+      capturedEvidence = input.evidenceText;
+      assert.equal(input.openGoogleTasks?.length, 1);
+      assert.equal(input.upcomingCalendarEvents?.length, 2);
+      return {
+        summary: "Zamknięto wykonany telefon do Toyoty w wiki, Tasks i Kalendarzu.",
+        closures: [
+          {
+            sourcePath: "wiki/obszary/auto/toyota.md",
+            text: "Zadzwonić do Toyota Carter Gdańsk o 15:00 — tel. +48 58 340 22 22 (al. Grunwaldzka 260, Gdańsk) @due(2026-11-27) #auto",
+            confidence: 0.96,
+            reason: "W sekcji Wizyta w serwisie potwierdzono wykonanie telefonu.",
+          },
+        ],
+        googleTaskCompletions: [
+          {
+            listId: "@default",
+            taskId: "gt-call-1500",
+            confidence: 0.95,
+            reason: "Telefon do Toyoty został już wykonany.",
+          },
+        ],
+        calendarDeletions: [
+          {
+            eventId: "ev-call-1500",
+            confidence: 0.95,
+            reason: "Przypomnienie o telefonie nieaktualne po rozmowie.",
+          },
+        ],
+      };
+    },
+  });
+
+  assert.match(capturedEvidence, /Zadzwoniono do Toyoty i umówiono wizytę serwisową/);
+  assert.equal(res.status, "executed");
+  assert.equal(res.closedTasks.length, 1);
+  assert.deepEqual(googleClient.completedTaskIds, ["gt-call-1500"]);
+  assert.deepEqual(googleClient.deletedEventIds, ["ev-call-1500"]);
+
+  const updatedToyota = files.get("wiki/obszary/auto/toyota.md") ?? "";
+  assert.match(updatedToyota, /- \[x\] Zadzwonić do Toyota Carter Gdańsk/);
+  assert.match(updatedToyota, /~~Kalendarz .*ev-call-1500.*~~ \*\(usunięto 2026-11-27\)\*/);
+  assert.match(updatedToyota, /~~Google Tasks .*gt-call-1500.*~~ \*\(ukończono 2026-11-27\)\*/);
+  assert.match(updatedToyota, /- Kalendarz \(2026-11-27T13:53:01Z\): \*\*Wizyta w Toyocie\*\*/);
+});
+
+test("POST /api/tasks/toggle completes matching Google Task and deletes matching Calendar reminder on manual check-off", async () => {
+  process.env.DEVICE_API_KEY = "test-device-key";
+  const { client, files } = createMockVault({
+    "wiki/obszary/auto/toyota.md": [
+      "---",
+      'title: "Toyota"',
+      "slug: obszary/auto/toyota",
+      "---",
+      "",
+      "- [ ] Zadzwonić do Toyota Carter Gdańsk o 15:00 — tel. +48 58 340 22 22 @due(2026-11-27) #auto",
+      "",
+      "## Synchronizacja Google",
+      "- Kalendarz (2026-11-27T07:27:45Z): **Telefon do Toyota Carter Gdańsk** (2026-11-27T15:00:00+01:00, id: `ev-call-1`)",
+      "- Google Tasks (Moje zadania): **Zadzwonić do Toyota Carter Gdańsk — tel. +48 58 340 22 22** (id: `gt-call-1`)",
+      "- Kalendarz (2026-11-27T13:53:01Z): **Wizyta w Toyocie** (2026-12-02T08:30:00+01:00, id: `ev-visit-1`)",
+      "",
+    ].join("\n"),
+  });
+
+  const googleClient = createMockGoogle(
+    [
+      {
+        id: "gt-call-1",
+        title: "Zadzwonić do Toyota Carter Gdańsk — tel. +48 58 340 22 22",
+        status: "needsAction",
+        listId: "@default",
+        listTitle: "Moje zadania",
+      },
+    ],
+    [
+      {
+        id: "ev-call-1",
+        summary: "Telefon do Toyota Carter Gdańsk",
+        start: "2026-11-27T15:00:00+01:00",
+      },
+      {
+        id: "ev-visit-1",
+        summary: "Wizyta w Toyocie",
+        start: "2026-12-02T08:30:00+01:00",
+      },
+    ],
+  );
+
+  const store = createInMemoryVaultStore();
+  const app = createApp({
+    now: () => new Date("2026-11-27T14:40:00Z"),
+    vaultStore: store,
+    vaultClient: client,
+    googleClient,
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as AddressInfo;
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${addr.port}/api/tasks/toggle`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-API-Key": "test-device-key",
+      },
+      body: JSON.stringify({
+        sourcePath: "wiki/obszary/auto/toyota.md",
+        text: "Zadzwonić do Toyota Carter Gdańsk o 15:00 — tel. +48 58 340 22 22 @due(2026-11-27) #auto",
+        completed: true,
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(googleClient.completedTaskIds, ["gt-call-1"]);
+    assert.deepEqual(googleClient.deletedEventIds, ["ev-call-1"]);
+    const updated = files.get("wiki/obszary/auto/toyota.md") ?? "";
+    assert.match(updated, /~~Kalendarz .*ev-call-1.*~~ \*\(usunięto 2026-11-27\)\*/);
+    assert.match(updated, /- Kalendarz \(2026-11-27T13:53:01Z\): \*\*Wizyta w Toyocie\*\*/);
   } finally {
     await new Promise<void>((resolve, reject) =>
       server.close((err) => (err ? reject(err) : resolve())),

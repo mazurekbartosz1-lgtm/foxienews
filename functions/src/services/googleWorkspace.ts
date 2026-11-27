@@ -13,6 +13,16 @@ export interface GoogleTaskItem {
   listTitle: string;
 }
 
+export interface GoogleCalendarEventItem {
+  id: string;
+  summary: string;
+  description?: string;
+  location?: string;
+  start: string;
+  end?: string;
+  htmlLink?: string;
+}
+
 export interface GoogleWorkspaceClient {
   isConfigured(): boolean;
   listTaskLists(): Promise<GoogleTaskListSummary[]>;
@@ -33,6 +43,13 @@ export interface GoogleWorkspaceClient {
     notes?: string;
     dueDate?: string;
   }): Promise<{ id: string; title: string }>;
+  completeTask?(params: { listId: string; taskId: string }): Promise<boolean>;
+  deleteTask?(params: { listId: string; taskId: string }): Promise<boolean>;
+  listCalendarEvents?(params: {
+    calendarId?: string;
+    timeMin: string;
+    timeMax: string;
+  }): Promise<GoogleCalendarEventItem[]>;
   createCalendarEvent(params: {
     calendarId?: string;
     summary: string;
@@ -43,6 +60,10 @@ export interface GoogleWorkspaceClient {
     location?: string;
     timeZone?: string;
   }): Promise<{ id: string; summary: string; htmlLink?: string }>;
+  deleteCalendarEvent?(params: {
+    calendarId?: string;
+    eventId: string;
+  }): Promise<boolean>;
 }
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -106,7 +127,11 @@ export function createGoogleWorkspaceClient(): GoogleWorkspaceClient {
     return cachedAccessToken;
   }
 
-  async function authedJsonFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
+  async function authedRequest(
+    url: string,
+    init: RequestInit = {},
+    options: { allowNotFound?: boolean } = {},
+  ): Promise<Response | null> {
     const token = await getAccessToken();
     const res = await fetch(url, {
       ...init,
@@ -118,12 +143,31 @@ export function createGoogleWorkspaceClient(): GoogleWorkspaceClient {
       },
     });
 
+    if (options.allowNotFound && (res.status === 404 || res.status === 410)) {
+      return null;
+    }
+
     if (!res.ok) {
       const text = await res.text();
       throw new Error(`Google API ${init.method ?? "GET"} ${url} -> ${res.status}: ${text}`);
     }
 
-    return (await res.json()) as T;
+    return res;
+  }
+
+  async function authedJsonFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
+    const res = await authedRequest(url, init);
+    if (!res) {
+      throw new Error(`Google API ${init.method ?? "GET"} ${url} -> unexpected empty response`);
+    }
+    if (res.status === 204) {
+      return {} as T;
+    }
+    const text = await res.text();
+    if (!text.trim()) {
+      return {} as T;
+    }
+    return JSON.parse(text) as T;
   }
 
   async function listTaskListsInternal(): Promise<GoogleTaskListSummary[]> {
@@ -264,6 +308,81 @@ export function createGoogleWorkspaceClient(): GoogleWorkspaceClient {
       };
     },
 
+    async completeTask(params: { listId: string; taskId: string }): Promise<boolean> {
+      const listId = encodeURIComponent(params.listId || "@default");
+      const taskId = encodeURIComponent(params.taskId);
+      const res = await authedRequest(
+        `${TASKS_BASE_URL}/lists/${listId}/tasks/${taskId}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            status: "completed",
+            completed: new Date().toISOString(),
+          }),
+        },
+        { allowNotFound: true },
+      );
+      return res !== null;
+    },
+
+    async deleteTask(params: { listId: string; taskId: string }): Promise<boolean> {
+      const listId = encodeURIComponent(params.listId || "@default");
+      const taskId = encodeURIComponent(params.taskId);
+      const res = await authedRequest(
+        `${TASKS_BASE_URL}/lists/${listId}/tasks/${taskId}`,
+        { method: "DELETE" },
+        { allowNotFound: true },
+      );
+      return res !== null;
+    },
+
+    async listCalendarEvents(params: {
+      calendarId?: string;
+      timeMin: string;
+      timeMax: string;
+    }): Promise<GoogleCalendarEventItem[]> {
+      const { calendarId: defaultCal } = readGoogleOAuthEnv();
+      const calendarId = encodeURIComponent(params.calendarId?.trim() || defaultCal);
+      const query = new URLSearchParams({
+        singleEvents: "true",
+        orderBy: "startTime",
+        maxResults: "100",
+        timeMin: params.timeMin,
+        timeMax: params.timeMax,
+      });
+
+      const data = await authedJsonFetch<{
+        items?: Array<{
+          id?: string;
+          status?: string;
+          summary?: string;
+          description?: string;
+          location?: string;
+          htmlLink?: string;
+          start?: { dateTime?: string; date?: string };
+          end?: { dateTime?: string; date?: string };
+        }>;
+      }>(`${CALENDAR_BASE_URL}/calendars/${calendarId}/events?${query.toString()}`);
+
+      return (data.items ?? [])
+        .filter(
+          (item) =>
+            item.status !== "cancelled" &&
+            Boolean(item.id && item.summary && (item.start?.dateTime || item.start?.date)),
+        )
+        .map((item) => ({
+          id: item.id!,
+          summary: item.summary!,
+          ...(item.description ? { description: item.description } : {}),
+          ...(item.location ? { location: item.location } : {}),
+          start: item.start!.dateTime ?? item.start!.date!,
+          ...(item.end?.dateTime || item.end?.date
+            ? { end: item.end.dateTime ?? item.end.date }
+            : {}),
+          ...(item.htmlLink ? { htmlLink: item.htmlLink } : {}),
+        }));
+    },
+
     async createCalendarEvent(params: {
       calendarId?: string;
       summary: string;
@@ -314,6 +433,21 @@ export function createGoogleWorkspaceClient(): GoogleWorkspaceClient {
         summary: created.summary ?? params.summary,
         htmlLink: created.htmlLink,
       };
+    },
+
+    async deleteCalendarEvent(params: {
+      calendarId?: string;
+      eventId: string;
+    }): Promise<boolean> {
+      const { calendarId: defaultCal } = readGoogleOAuthEnv();
+      const calendarId = encodeURIComponent(params.calendarId?.trim() || defaultCal);
+      const eventId = encodeURIComponent(params.eventId);
+      const res = await authedRequest(
+        `${CALENDAR_BASE_URL}/calendars/${calendarId}/events/${eventId}`,
+        { method: "DELETE" },
+        { allowNotFound: true },
+      );
+      return res !== null;
     },
   };
 }

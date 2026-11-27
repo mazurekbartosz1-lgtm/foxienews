@@ -15,6 +15,8 @@ import {
 } from "./github.js";
 import {
   createGoogleWorkspaceClient,
+  type GoogleCalendarEventItem,
+  type GoogleTaskItem,
   type GoogleWorkspaceClient,
 } from "./googleWorkspace.js";
 import { slugifyPolish } from "./markdown.js";
@@ -29,7 +31,11 @@ import {
   type BuildVaultCommandPlanFn,
   type SelectRelevantFilesFn,
 } from "./vaultCommandAgent.js";
-import { isReconcilableWikiPath } from "./taskReconciler.js";
+import {
+  cleanupGoogleForClosedTasks,
+  isReconcilableWikiPath,
+  markGoogleSyncIdsResolved,
+} from "./taskReconciler.js";
 import {
   buildWikiPageDoc,
   cleanTaskLineText,
@@ -52,6 +58,19 @@ export interface CompletedTaskRef {
   reason?: string;
 }
 
+export interface CompletedGoogleTaskRef {
+  listId: string;
+  taskId: string;
+  title?: string;
+  reason?: string;
+}
+
+export interface CancelledCalendarEventRef {
+  eventId: string;
+  summary?: string;
+  reason?: string;
+}
+
 export interface OrganizerDecision {
   intent: NoteIntent;
   targetPath: string;
@@ -63,6 +82,8 @@ export interface OrganizerDecision {
   contentMarkdown: string;
   tasks: string[];
   completedTaskRefs?: CompletedTaskRef[];
+  completeGoogleTasks?: CompletedGoogleTaskRef[];
+  cancelCalendarEvents?: CancelledCalendarEventRef[];
   indexSection: IndexSectionName;
   indexDescription: string;
   logEntry: string;
@@ -76,6 +97,17 @@ export type ClassifyInboxNoteFn = (params: {
   wikiIndexMarkdown: string;
   existingWikiPaths: string[];
   openTasks?: Array<{ sourcePath: string; text: string }>;
+  openGoogleTasks?: Array<{
+    id: string;
+    listId: string;
+    listTitle: string;
+    title: string;
+  }>;
+  upcomingCalendarEvents?: Array<{
+    id: string;
+    summary: string;
+    start: string;
+  }>;
   noteDate: string;
 }) => Promise<OrganizerDecision>;
 
@@ -284,6 +316,17 @@ export async function classifyInboxNoteWithGemini(params: {
   wikiIndexMarkdown: string;
   existingWikiPaths: string[];
   openTasks?: Array<{ sourcePath: string; text: string }>;
+  openGoogleTasks?: Array<{
+    id: string;
+    listId: string;
+    listTitle: string;
+    title: string;
+  }>;
+  upcomingCalendarEvents?: Array<{
+    id: string;
+    summary: string;
+    start: string;
+  }>;
   noteDate: string;
 }): Promise<OrganizerDecision> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -303,6 +346,20 @@ export async function classifyInboxNoteWithGemini(params: {
       ? params.openTasks.map((t) => `- [${t.sourcePath}] ${t.text}`).join("\n")
       : "(brak otwartych zadań)";
 
+  const openGoogleTasksList =
+    params.openGoogleTasks && params.openGoogleTasks.length > 0
+      ? params.openGoogleTasks
+          .map((t) => `- [listId:${t.listId} | taskId:${t.id}] (${t.listTitle}) ${t.title}`)
+          .join("\n")
+      : "(brak)";
+
+  const upcomingCalendarList =
+    params.upcomingCalendarEvents && params.upcomingCalendarEvents.length > 0
+      ? params.upcomingCalendarEvents
+          .map((ev) => `- [eventId:${ev.id}] ${ev.start} — ${ev.summary}`)
+          .join("\n")
+      : "(brak)";
+
   const prompt = `Jesteś Agentem Organizatorem prywatnego vaulta Obsidian (taksonomia PARA + Dziennik).
 Twoim zadaniem jest przeanalizowanie nowej surowej notatki z \`raw/inbox/\` i wskazanie, gdzie i w jakiej formie ją zapisać w \`wiki/\`.
 
@@ -315,8 +372,14 @@ ${existingList}
 AKTUALNY SPIS TREŚCI (wiki/index.md):
 ${params.wikiIndexMarkdown}
 
-AKTUALNE OTWARTE ZADANIA UŻYTKOWNIKA:
+AKTUALNE OTWARTE ZADANIA WIKI UŻYTKOWNIKA:
 ${openTasksList}
+
+OTWARTE ZADANIA GOOGLE TASKS:
+${openGoogleTasksList}
+
+NADCHODZĄCE WYDARZENIA GOOGLE CALENDAR:
+${upcomingCalendarList}
 
 NOWA NOTATKA DO PRZETWORZENIA (${params.inboxRelativePath}, data notatki: ${params.noteDate}):
 \`\`\`markdown
@@ -333,9 +396,16 @@ REGUŁY DECYZJI:
 2. Jeśli notatka jest testem dyktafonu, konfiguracji lub spacerowym testem nagrania, ustaw \`isTestNote: true\`, \`intent: "journal"\`, \`targetPath: "wiki/dziennik/${params.noteDate}.md"\` i dodaj tag \`test\`.
    Jeśli notatka jest wyraźnym poleceniem zmiany struktury lub porządkowania repozytorium Obsidian / folderów / stron wiki (np. "zrób folder zdrowie i samopoczucie", "uporządkuj notatki o X jako oddzielne wiki", "przenieś wpisy o Y do Z"), ustaw \`intent: "vault-command"\`, \`targetPath: "wiki/dziennik/${params.noteDate}.md"\` (zostanie obsłużone bezpośrednio przez Kuratora Wiki bez dopisywania śmieciowego wpisu do dziennika).
 3. Nigdy nie wybieraj chronionych plików: \`wiki/index.md\`, \`wiki/log.md\`, \`wiki/projekty/foxie-notes/status.md\`, \`wiki/projekty/foxie-notes/index.md\`, \`wiki/projekty/foxie-notes/sprzet-waveshare-v2.md\` ani żadnego pliku w \`wiki/projekty/foxie-notes/zadania/\`.
-4. Zachowaj wszystkie konkretne fakty, godziny, kwoty, nazwy i zadania (z \`@due(YYYY-MM-DD)\` jeśli padła konkretna data). Konsoliduj powiązane kroki jednej sprawy w JEDNO konkretne zadanie — nie rozbijaj pojedynczej czynności na osobne meta-zadanie typu "znaleźć numer/sprawdzić adres" i właściwe wykonanie.
+4. **ŚCISŁE ROZDZIELENIE KALENDARZ vs TODO (ALBO-ALBO):**
+   - Jeśli notatka dotyczy zaplanowanej wizyty, spotkania lub przypomnienia o konkretnej godzinie (np. "wizyta w środę o 8:30", "przypomnij o 15:00 zadzwonić"), ustaw \`intent: "plan-calendar"\` i **NIE** wpisuj tej samej czynności do \`tasks\` (zostaw \`tasks: []\`, chyba że w notatce jest zupełnie osobne bezterminowe zadanie!).
+   - Jeśli notatka zawiera bezterminową sprawę do zrobienia lub listę zakupów bez konkretnej godziny, ustaw \`intent: "todo"\` i wpisz skonsolidowane zadanie w \`tasks\` (z \`@due(YYYY-MM-DD)\` jeśli padła data).
+   - Zachowaj wszystkie konkretne fakty, godziny, kwoty i nazwy. Konsoliduj powiązane kroki jednej sprawy w jedno działanie — bez meta-zadań typu "znaleźć numer/sprawdzić adres".
 5. \`contentMarkdown\` nie może zawierać YAML frontmattera ani nagłówka H1 (\`# ...\`) ani sekcji \`## Zadania\` (zadania podaj wyłącznie w polu \`tasks\`).
-6. Jeśli nowa notatka wyraźnie stwierdza, że któreś z powyższych otwartych zadań zostało już wykonane, załatwione lub odwołane (np. "dzwoniłem do Toyoty, umówione", "zrobiłem zakupy", "naprawiłem X"), wpisz je do \`completedTaskRefs\` podając dokładny \`sourcePath\` i dokładny \`text\` z listy otwartych zadań. Zwróć pustą tablicę \`[]\`, jeśli notatka NIE potwierdza wykonania żadnego otwartego zadania.
+6. Jeśli nowa notatka wyraźnie stwierdza, że któraś ze spraw została już wykonana, załatwiona lub odwołana (np. "dzwoniłem do Toyoty, umówione", "zrobiłem zakupy", "naprawiłem X"):
+   - wpisz do \`completedTaskRefs\` WSZYSTKIE pasujące otwarte zadania wiki (podając dokładny \`sourcePath\` i dokładny \`text\`),
+   - wpisz do \`completeGoogleTasks\` WSZYSTKIE pasujące otwarte zadania z Google Tasks (\`listId\`, \`taskId\`, \`title\`, \`reason\`),
+   - wpisz do \`cancelCalendarEvents\` nieaktualne przypomnienia/wydarzenia w Kalendarzu dotyczące wykonanej lub odwołanej czynności (np. "Telefon do Toyota Carter Gdańsk", jeśli telefon już wykonano — NIE usuwaj nowo umówionej przyszłej wizyty!).
+   Jeśli notatka nie potwierdza wykonania żadnej istniejącej sprawy, zwróć puste tablice \`[]\`.
 7. Zwróć WYŁĄCZNIE poprawny obiekt JSON o polach:
 {
   "intent": "knowledge" | "project" | "plan-calendar" | "todo" | "research-idea" | "journal" | "vault-command",
@@ -346,8 +416,10 @@ REGUŁY DECYZJI:
   "relatedLinks": ["opcjonalne slugi bez [[]], np. projekty/foxie-notes/index"],
   "sectionHeading": "Krótki nagłówek sekcji dla tego wpisu (max 6 słów)",
   "contentMarkdown": "Zwięzła treść po polsku w Markdown (bez H1, bez frontmattera, bez sekcji Zadania)",
-  "tasks": ["zadania bez prefiksu '- [ ]'; pusta tablica jeśli brak"],
+  "tasks": ["bezterminowe zadania bez prefiksu '- [ ]'; pusta tablica jeśli brak lub jeśli to wydarzenie w kalendarzu"],
   "completedTaskRefs": [{ "sourcePath": "wiki/...", "text": "dokładny tekst otwartego zadania", "reason": "krótki powód" }],
+  "completeGoogleTasks": [{ "listId": "@default", "taskId": "id", "title": "tytuł", "reason": "krótki powód" }],
+  "cancelCalendarEvents": [{ "eventId": "id", "summary": "tytuł", "reason": "krótki powód" }],
   "indexSection": "Projekty" | "Obszary" | "Pomysły" | "Zasoby" | "Dziennik",
   "indexDescription": "1 krótkie zdanie opisu strony do wiki/index.md",
   "logEntry": "1 krótkie zdanie do wiki/log.md co dodano/zaktualizowano",
@@ -452,6 +524,44 @@ REGUŁY DECYZJI:
     }
   }
 
+  const completeGoogleTasks: CompletedGoogleTaskRef[] = [];
+  if (Array.isArray(parsed.completeGoogleTasks)) {
+    for (const rawRef of parsed.completeGoogleTasks) {
+      if (!rawRef || typeof rawRef !== "object") continue;
+      const obj = rawRef as Record<string, unknown>;
+      const listId = typeof obj.listId === "string" ? obj.listId.trim() : "@default";
+      const taskId = typeof obj.taskId === "string" ? obj.taskId.trim() : "";
+      const taskTitle = typeof obj.title === "string" ? obj.title.trim() : undefined;
+      const reason = typeof obj.reason === "string" ? obj.reason.trim() : undefined;
+      if (taskId) {
+        completeGoogleTasks.push({
+          listId: listId || "@default",
+          taskId,
+          ...(taskTitle ? { title: taskTitle } : {}),
+          ...(reason ? { reason } : {}),
+        });
+      }
+    }
+  }
+
+  const cancelCalendarEvents: CancelledCalendarEventRef[] = [];
+  if (Array.isArray(parsed.cancelCalendarEvents)) {
+    for (const rawRef of parsed.cancelCalendarEvents) {
+      if (!rawRef || typeof rawRef !== "object") continue;
+      const obj = rawRef as Record<string, unknown>;
+      const eventId = typeof obj.eventId === "string" ? obj.eventId.trim() : "";
+      const evSummary = typeof obj.summary === "string" ? obj.summary.trim() : undefined;
+      const reason = typeof obj.reason === "string" ? obj.reason.trim() : undefined;
+      if (eventId) {
+        cancelCalendarEvents.push({
+          eventId,
+          ...(evSummary ? { summary: evSummary } : {}),
+          ...(reason ? { reason } : {}),
+        });
+      }
+    }
+  }
+
   return {
     intent: isTestNote ? "journal" : intent,
     targetPath,
@@ -467,6 +577,8 @@ REGUŁY DECYZJI:
       task.replace(/^\s*[-*]\s*\[[ xX]\]\s*/, "").trim(),
     ),
     ...(completedTaskRefs.length > 0 ? { completedTaskRefs } : {}),
+    ...(completeGoogleTasks.length > 0 ? { completeGoogleTasks } : {}),
+    ...(cancelCalendarEvents.length > 0 ? { cancelCalendarEvents } : {}),
     indexSection: isTestNote ? "Dziennik" : indexSection,
     indexDescription,
     logEntry,
@@ -926,12 +1038,59 @@ export async function organizeInboxFile(params: {
     const indexRepoPath = joinRepoPath(params.vaultPrefix, "wiki/index.md");
     const logRepoPath = joinRepoPath(params.vaultPrefix, "wiki/log.md");
 
-    const [treeEntries, schemaMd, indexMd, logMd, openStoreTasks] = await Promise.all([
+    const gClient = params.googleClient ?? createGoogleWorkspaceClient();
+    const googleConfigured = gClient.isConfigured();
+
+    const fetchOpenGoogleTasks = async (): Promise<GoogleTaskItem[]> => {
+      if (!googleConfigured || !gClient.listTasks) return [];
+      try {
+        let lists = await gClient.listTaskLists();
+        if (lists.length === 0) lists = [{ id: "@default", title: "Moje zadania" }];
+        const perList = await Promise.all(
+          lists.slice(0, 6).map((l) =>
+            gClient
+              .listTasks!({
+                listId: l.id,
+                listTitle: l.title,
+                showCompleted: false,
+                showHidden: false,
+              })
+              .catch(() => [] as GoogleTaskItem[]),
+          ),
+        );
+        return perList.flat().filter((t) => t.status !== "completed");
+      } catch {
+        return [];
+      }
+    };
+
+    const fetchUpcomingCalendar = async (): Promise<GoogleCalendarEventItem[]> => {
+      if (!googleConfigured || !gClient.listCalendarEvents) return [];
+      try {
+        const timeMin = new Date(nowDate.getTime() - 12 * 60 * 60 * 1000).toISOString();
+        const timeMax = new Date(nowDate.getTime() + 14 * 24 * 60 * 60 * 1000).toISOString();
+        return await gClient.listCalendarEvents({ timeMin, timeMax });
+      } catch {
+        return [];
+      }
+    };
+
+    const [
+      treeEntries,
+      schemaMd,
+      indexMd,
+      logMd,
+      openStoreTasks,
+      openGoogleTasks,
+      upcomingCalendarEvents,
+    ] = await Promise.all([
       params.vaultClient.listTree(),
       params.vaultClient.fetchFile(schemaRepoPath),
       params.vaultClient.fetchFile(indexRepoPath),
       params.vaultClient.fetchFile(logRepoPath),
       params.store.listOpenTasks(),
+      fetchOpenGoogleTasks(),
+      fetchUpcomingCalendar(),
     ]);
 
     const existingWikiPaths = treeEntries
@@ -959,6 +1118,25 @@ export async function organizeInboxFile(params: {
       wikiIndexMarkdown: indexMd ?? "",
       existingWikiPaths,
       openTasks: openTasksForClassifier,
+      ...(openGoogleTasks.length > 0
+        ? {
+            openGoogleTasks: openGoogleTasks.slice(0, 40).map((gt) => ({
+              id: gt.id,
+              listId: gt.listId,
+              listTitle: gt.listTitle,
+              title: gt.title,
+            })),
+          }
+        : {}),
+      ...(upcomingCalendarEvents.length > 0
+        ? {
+            upcomingCalendarEvents: upcomingCalendarEvents.slice(0, 40).map((ev) => ({
+              id: ev.id,
+              summary: ev.summary,
+              start: ev.start,
+            })),
+          }
+        : {}),
       noteDate,
     });
 
@@ -1040,6 +1218,8 @@ export async function organizeInboxFile(params: {
     const maxCommitAttempts = 4;
     let commitRes: { commitSha: string; treeSha: string; branch: string } | undefined;
     let syncedCrossFileUpdates = new Map<string, { rel: string; markdown: string }>();
+    let committedTargetMarkdown = "";
+    let closedTaskTextsApplied: string[] = [];
 
     for (let attempt = 0; attempt < maxCommitAttempts; attempt++) {
       let currentIndexMd = indexMd;
@@ -1142,6 +1322,7 @@ export async function organizeInboxFile(params: {
           });
 
       let autoClosedCount = 0;
+      const attemptClosedTexts: string[] = [];
       const attemptCrossUpdates = new Map<string, { rel: string; markdown: string }>();
 
       for (const ref of validCompletedRefs) {
@@ -1158,6 +1339,7 @@ export async function organizeInboxFile(params: {
           if (toggled.found && toggled.changed) {
             nextPageMarkdown = toggled.markdown;
             autoClosedCount++;
+            attemptClosedTexts.push(cleanRefText);
           }
         } else {
           const refRepoPath = joinRepoPath(params.vaultPrefix, ref.rel);
@@ -1177,6 +1359,7 @@ export async function organizeInboxFile(params: {
               markdown: toggled.markdown,
             });
             autoClosedCount++;
+            attemptClosedTexts.push(cleanRefText);
           }
         }
       }
@@ -1225,6 +1408,8 @@ export async function organizeInboxFile(params: {
           maxRetries: 0,
         });
         syncedCrossFileUpdates = attemptCrossUpdates;
+        committedTargetMarkdown = nextPageMarkdown;
+        closedTaskTextsApplied = attemptClosedTexts;
         break;
       } catch (commitErr) {
         if (isGitConflictError(commitErr) && attempt + 1 < maxCommitAttempts) {
@@ -1236,6 +1421,26 @@ export async function organizeInboxFile(params: {
 
     if (!commitRes) {
       throw new Error("Failed to commit organized inbox note after retries");
+    }
+
+    // Sync target page + cross-file task updates immediately to Firestore
+    {
+      const targetPage = buildWikiPageDoc({
+        path: targetRepoPath,
+        relativePath: targetRelativePath,
+        markdown: committedTargetMarkdown,
+        updatedAt: nowIso,
+      });
+      await params.store.upsertWikiPage(targetPage);
+      const targetTasks = isTaskSourceExcluded(targetRelativePath)
+        ? []
+        : extractTasksFromMarkdown({
+            markdown: committedTargetMarkdown,
+            sourcePath: targetRepoPath,
+            sourceSlug: targetPage.slug,
+            updatedAt: nowIso,
+          });
+      await params.store.replaceTasksForSource(targetRepoPath, targetTasks);
     }
 
     for (const [repoPath, updated] of syncedCrossFileUpdates.entries()) {
@@ -1255,6 +1460,129 @@ export async function organizeInboxFile(params: {
             updatedAt: nowIso,
           });
       await params.store.replaceTasksForSource(repoPath, nextTasks);
+    }
+
+    // Best-effort Google Tasks + Calendar cleanup when this note completed/cancelled prior items
+    const googleTasksCompleted: Array<{
+      id: string;
+      listId: string;
+      title: string;
+      reason?: string;
+    }> = [];
+    const calendarEventsDeleted: Array<{
+      id: string;
+      summary: string;
+      reason?: string;
+    }> = [];
+    const resolvedSyncIds: Array<{ id: string; status: "usunięto" | "ukończono" }> = [];
+    const completedGTaskIds = new Set<string>();
+    const deletedCalEventIds = new Set<string>();
+
+    if (googleConfigured) {
+      if (gClient.completeTask && decision.completeGoogleTasks?.length) {
+        const openById = new Map(openGoogleTasks.map((t) => [t.id, t]));
+        for (const ref of decision.completeGoogleTasks) {
+          if (completedGTaskIds.has(ref.taskId)) continue;
+          const live = openById.get(ref.taskId);
+          const listId = live?.listId ?? ref.listId;
+          try {
+            const ok = await gClient.completeTask({ listId, taskId: ref.taskId });
+            if (ok) {
+              completedGTaskIds.add(ref.taskId);
+              googleTasksCompleted.push({
+                id: ref.taskId,
+                listId,
+                title: live?.title ?? ref.title ?? ref.taskId,
+                ...(ref.reason ? { reason: ref.reason } : {}),
+              });
+              resolvedSyncIds.push({ id: ref.taskId, status: "ukończono" });
+            }
+          } catch (err) {
+            console.warn(
+              `[inboxOrganizer] Google Task complete failed (${ref.taskId}):`,
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+        }
+      }
+
+      if (gClient.deleteCalendarEvent && decision.cancelCalendarEvents?.length) {
+        const calById = new Map(upcomingCalendarEvents.map((ev) => [ev.id, ev]));
+        for (const ref of decision.cancelCalendarEvents) {
+          if (deletedCalEventIds.has(ref.eventId)) continue;
+          const live = calById.get(ref.eventId);
+          try {
+            const ok = await gClient.deleteCalendarEvent({ eventId: ref.eventId });
+            if (ok) {
+              deletedCalEventIds.add(ref.eventId);
+              calendarEventsDeleted.push({
+                id: ref.eventId,
+                summary: live?.summary ?? ref.summary ?? ref.eventId,
+                ...(ref.reason ? { reason: ref.reason } : {}),
+              });
+              resolvedSyncIds.push({ id: ref.eventId, status: "usunięto" });
+            }
+          } catch (err) {
+            console.warn(
+              `[inboxOrganizer] Google Calendar delete failed (${ref.eventId}):`,
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+        }
+      }
+
+      if (closedTaskTextsApplied.length > 0) {
+        const pageMds = [
+          committedTargetMarkdown,
+          ...Array.from(syncedCrossFileUpdates.values()).map((u) => u.markdown),
+        ];
+        const detCleanup = await cleanupGoogleForClosedTasks({
+          closedTaskTexts: closedTaskTextsApplied,
+          pageMarkdowns: pageMds,
+          googleClient: gClient,
+          openGoogleTasks,
+          upcomingCalendarEvents,
+          skipTaskIds: completedGTaskIds,
+          skipEventIds: deletedCalEventIds,
+          nowDate,
+        });
+        googleTasksCompleted.push(...detCleanup.googleTasksCompleted);
+        calendarEventsDeleted.push(...detCleanup.calendarEventsDeleted);
+        resolvedSyncIds.push(...detCleanup.resolvedSyncIds);
+      }
+
+      if (resolvedSyncIds.length > 0) {
+        const syncMarkChanges: AtomicFileChange[] = [];
+        const markedTarget = markGoogleSyncIdsResolved({
+          markdown: committedTargetMarkdown,
+          resolved: resolvedSyncIds,
+          dateStr: nowIso.slice(0, 10),
+          updatedAtIso: nowIso,
+        });
+        if (markedTarget.changed) {
+          committedTargetMarkdown = markedTarget.markdown;
+          syncMarkChanges.push({ path: targetRepoPath, content: markedTarget.markdown });
+        }
+        for (const [repoPath, updated] of syncedCrossFileUpdates.entries()) {
+          const markedCross = markGoogleSyncIdsResolved({
+            markdown: updated.markdown,
+            resolved: resolvedSyncIds,
+            dateStr: nowIso.slice(0, 10),
+            updatedAtIso: nowIso,
+          });
+          if (markedCross.changed) {
+            syncMarkChanges.push({ path: repoPath, content: markedCross.markdown });
+          }
+        }
+        if (syncMarkChanges.length > 0) {
+          await params.vaultClient
+            .commitAtomicChanges({
+              changes: syncMarkChanges,
+              commitMessage: `agent(organizer): mark resolved Google sync items`,
+            })
+            .catch(() => {});
+        }
+      }
     }
 
     let researchResult: ResearchRunResult | undefined;
@@ -1289,14 +1617,14 @@ export async function organizeInboxFile(params: {
       (decision.intent === "plan-calendar" || decision.intent === "todo") &&
       params.enablePlanningAgent !== false
     ) {
-      const gClient = params.googleClient ?? createGoogleWorkspaceClient();
-      if (gClient.isConfigured()) {
+      if (googleConfigured) {
         try {
           planningResult = await runPlanningAgent({
             topicTitle: decision.title,
             noteMarkdown: rawMarkdown,
             sourcePath: processedRepoPath,
             targetRepoPath,
+            intent: decision.intent,
             googleClient: gClient,
             vaultClient: params.vaultClient,
             extractPlan: params.extractPlan,
@@ -1363,6 +1691,8 @@ export async function organizeInboxFile(params: {
       commitSha: commitRes.commitSha,
       ...(researchResult ? { research: researchResult } : {}),
       ...(planningResult ? { planning: planningResult } : {}),
+      ...(googleTasksCompleted.length > 0 ? { googleTasksCompleted } : {}),
+      ...(calendarEventsDeleted.length > 0 ? { calendarEventsDeleted } : {}),
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

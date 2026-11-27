@@ -307,7 +307,7 @@ test("Webhook plan-calendar -> Organizer -> Planning agent creates Calendar even
   }
 });
 
-test("runPlanningAgent enriches facts, consolidates into 1 actionable task + 1 event, and avoids duplicate ## Synchronizacja Google headers", async () => {
+test("runPlanningAgent enriches facts, enforces Calendar-only for timed reminders (no duplicate Todo), and avoids duplicate ## Synchronizacja Google headers", async () => {
   const mock = createPlanningMockClients({
     "wiki/obszary/auto/toyota.md": [
       "---",
@@ -329,6 +329,7 @@ test("runPlanningAgent enriches facts, consolidates into 1 actionable task + 1 e
       "Znaleźć numer telefonu do Toyota Carter Gdańsk na Grunwaldzkiej i przypomnieć o 15:00 żeby zadzwonić.",
     sourcePath: "raw/processed/2026-11/2026-11-27-toyota.md",
     targetRepoPath: "wiki/obszary/auto/toyota.md",
+    intent: "plan-calendar",
     googleClient: mock.googleClient,
     vaultClient: mock.vaultClient,
     now: () => new Date("2026-11-27T07:15:00Z"),
@@ -339,7 +340,8 @@ test("runPlanningAgent enriches facts, consolidates into 1 actionable task + 1 e
         { title: "Toyota Carter Gdańsk", uri: "https://www.toyotacarter.pl/kontakt" },
       ],
     }),
-    extractPlan: async ({ enrichment }) => {
+    extractPlan: async ({ enrichment, intent }) => {
+      assert.equal(intent, "plan-calendar");
       assert.equal(enrichment?.needed, true);
       assert.match(enrichment?.factsMarkdown ?? "", /\+48 58 340 99 00/);
       return {
@@ -352,6 +354,7 @@ test("runPlanningAgent enriches facts, consolidates into 1 actionable task + 1 e
             confidence: 0.95,
           },
         ],
+        // Even if model emits a duplicate task for the same timed call, guardrail drops it
         tasks: [
           {
             title: "Zadzwonić do Toyota Carter Gdańsk o 15:00 — tel. +48 58 340 99 00",
@@ -365,15 +368,53 @@ test("runPlanningAgent enriches facts, consolidates into 1 actionable task + 1 e
   });
 
   assert.equal(result.status, "synced");
-  assert.equal(result.tasksCreated.length, 1);
   assert.equal(result.calendarEventsCreated.length, 1);
-  assert.match(mock.createdTasks[0].notes ?? "", /\+48 58 340 99 00/);
-  assert.match(mock.createdTasks[0].notes ?? "", /toyotacarter\.pl\/kontakt/);
+  assert.equal(result.tasksCreated.length, 0);
+  assert.match(mock.createdEvents[0].description ?? "", /\+48 58 340 99 00/);
+  assert.match(mock.createdEvents[0].description ?? "", /toyotacarter\.pl\/kontakt/);
   assert.equal(mock.createdEvents[0].location, "al. Grunwaldzka 260, 80-314 Gdańsk");
 
   const updatedWiki = mock.files.get("wiki/obszary/auto/toyota.md") ?? "";
   assert.equal((updatedWiki.match(/## Synchronizacja Google/g) ?? []).length, 1);
   assert.match(updatedWiki, /\*\*Stary wpis\*\*/);
-  assert.match(updatedWiki, /\+48 58 340 99 00/);
+  assert.match(updatedWiki, /\*\*Telefon do Toyota Carter Gdańsk\*\*/);
+});
+
+test("runPlanningAgent creates Todo-only (no Calendar event) for untimed tasks", async () => {
+  const mock = createPlanningMockClients({});
+
+  const result = await runPlanningAgent({
+    topicTitle: "Filtr kabinowy",
+    noteMarkdown: "Kupić nowy filtr kabinowy do auta i wymienić w wolnej chwili.",
+    intent: "todo",
+    googleClient: mock.googleClient,
+    now: () => new Date("2026-11-27T10:00:00Z"),
+    enrichContext: async () => ({ needed: false, factsMarkdown: "", sources: [] }),
+    extractPlan: async ({ intent }) => {
+      assert.equal(intent, "todo");
+      return {
+        calendarEvents: [
+          {
+            summary: "Wymiana filtra",
+            startIso: "2026-11-28",
+            allDay: true,
+            confidence: 0.8,
+          },
+        ],
+        tasks: [
+          {
+            title: "Kupić i wymienić filtr kabinowy",
+            notes: "W wolnej chwili",
+          },
+        ],
+        listItems: [],
+      };
+    },
+  });
+
+  assert.equal(result.status, "synced");
+  assert.equal(result.calendarEventsCreated.length, 0);
+  assert.equal(result.tasksCreated.length, 1);
+  assert.equal(result.tasksCreated[0].title, "Kupić i wymienić filtr kabinowy");
 });
 

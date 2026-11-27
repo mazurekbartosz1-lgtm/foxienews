@@ -13,6 +13,7 @@
 #include <time.h>
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
+#include "driver/usb_serial_jtag.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -164,6 +165,10 @@ static ButtonIsrState btnPwr{PIN_BTN_PWR};
 
 static void markUserActivity() {
   lastActivityMs = millis();
+}
+
+static bool isUsbHostConnected() {
+  return usb_serial_jtag_is_connected();
 }
 
 static void IRAM_ATTR handleTouchIsr() {
@@ -1881,12 +1886,13 @@ void loop() {
     } else if (ch == 's') {
       uint32_t batMv = readBatteryMilliVolts();
       uint8_t batPct = readBatteryPercent();
-      Serial.printf("[Diag] state=%d wifi=%d cpuMhz=%lu batMv=%lu batPct=%u audioReady=%d es8311=0x%04X rev=0x%02X probe=%uB(peak=%d,rms=%u) sdMounted=%d sdPending=%u psramFree=%lu stackFree=%lu lastWifiErr=%u apiUrlSet=%d apiKeySet=%d\n",
+      Serial.printf("[Diag] state=%d wifi=%d cpuMhz=%lu batMv=%lu batPct=%u usbHost=%d audioReady=%d es8311=0x%04X rev=0x%02X probe=%uB(peak=%d,rms=%u) sdMounted=%d sdPending=%u psramFree=%lu stackFree=%lu lastWifiErr=%u apiUrlSet=%d apiKeySet=%d\n",
                     static_cast<int>(currentState),
                     static_cast<int>(WiFi.status()),
                     static_cast<unsigned long>(getCpuFrequencyMhz()),
                     static_cast<unsigned long>(batMv),
                     static_cast<unsigned>(batPct),
+                    isUsbHostConnected() ? 1 : 0,
                     audioRecorder.isReady() ? 1 : 0,
                     audioRecorder.chipId(),
                     audioRecorder.chipRev(),
@@ -2021,7 +2027,9 @@ void loop() {
       enterState(DeviceState::Ready, true);
     }
   } else if (!isSleeping && currentState == DeviceState::Ready) {
-    if ((now - lastActivityMs) >= INACTIVITY_SLEEP_MS) {
+    if (isUsbHostConnected()) {
+      lastActivityMs = now;
+    } else if ((now - lastActivityMs) >= INACTIVITY_SLEEP_MS) {
       enterDeepSleepHibernation("3 min bezczynnosci");
       return;
     }

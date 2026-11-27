@@ -1,13 +1,18 @@
 ---
 title: Dziennik zmian
 slug: log
-updated_at: 2026-11-27T14:26:00Z
+updated_at: 2026-11-27T14:42:00Z
 tags: [log]
 ---
 
 # Dziennik zmian (LLM Wiki & Rozwój Projektu)
 
 ## 2026-11-27
+- **Pełne czyszczenie Wiki + Google Tasks + Google Calendar, ścisły podział Kalendarz vs Todo oraz blokada deep-sleep na USB (`functions/` + `firmware/`):**
+  - Rozszerzono [`googleWorkspace.ts`](../../../functions/src/services/googleWorkspace.ts) o `completeTask`, `deleteTask`, `listCalendarEvents` i `deleteCalendarEvent` (obsługa `204`/`404`/`410`), a [`taskReconciler.ts`](../../../functions/src/services/taskReconciler.ts), [`inboxOrganizer.ts`](../../../functions/src/services/inboxOrganizer.ts) oraz `POST /api/tasks/toggle` w [`app.ts`](../../../functions/src/app.ts) o domykanie zadań w Google Tasks, usuwanie nieaktualnych przypomnień w Google Calendar, analizę treści stron tematycznych (`extractPageBodyForEvidence`) i oznaczanie rozliczonych wpisów w `## Synchronizacja Google` (z ochroną nowych przyszłych wizyt).
+  - W [`planningAgent.ts`](../../../functions/src/services/planningAgent.ts), [`inboxOrganizer.ts`](../../../functions/src/services/inboxOrganizer.ts) i [`gemini.ts`](../../../functions/src/services/gemini.ts) wprowadzono ścisłą zasadę **ALBO Kalendarz, ALBO Todo** (wydarzenia z konkretną godziną trafiają wyłącznie do Google Calendar, a bezterminowe zadania wyłącznie do Google Tasks; strażnik `deduplicateTasksAgainstCalendarEvents` blokuje duplikaty).
+  - W [`main.cpp`](../../../firmware/src/main.cpp) dodano `isUsbHostConnected()` (`usb_serial_jtag_is_connected()`), które blokuje automatyczny `deep_sleep` przy podpiętym komputerze po USB (`usbHost=1` na `COM5`, `RAM 17.1%`, `Flash 37.0%`).
+  - Testy `npm --prefix functions test`: `40/40` pass; wdrożono wszystkie 5 funkcji w Firebase (`api`, `inboxSweeper`, `weeklyGardener`, `weeklyReview`, `taskReconciler`) i uruchomiono `POST /api/agents/reconcile-tasks`, co zamknęło zaległy telefon w `wiki/obszary/auto/toyota.md`, ukończyło 3 powiązane zadania w Google Tasks oraz usunęło przeterminowane przypomnienie `Telefon do Toyota Carter Gdańsk` z Google Calendar (z zachowaniem przyszłej wizyty `Wizyta w Toyocie` `2026-12-02`).
 - **Sygnał dźwiękowy `beep` ES8311 + NS4150B po zakończeniu nagrania (`firmware/` + `COM5`):**
   - Przebudowano [`audio_recorder.h`](../../../firmware/include/audio_recorder.h) i [`audio_recorder.cpp`](../../../firmware/src/audio_recorder.cpp) na full-duplex I²S (`I2S_NUM_0`, jednoczesne `txHandle_` na `DOUT=45` i `rxHandle_` na `DIN=16`, wyciszenie DAC `0x31=0x60`/`0x32=0x00` w spoczynku i podczas nagrywania).
   - Dodano beztrzaskowe odtwarzanie `playBeep()` / `playBeepInternal()` z `8 ms` fade-in/fade-out, sterowaniem wzmacniacza `PA_CTRL=46` przed/po ciszy DMA (`880 Hz -> 1175 Hz` dla `RecordDone`, `520 Hz` dla `RecordCancel` / zbyt krótkiego nagrania) oraz podpięto sygnał w [`main.cpp`](../../../firmware/src/main.cpp) (`finishRecordingAndDispatch`, anulowanie `PWR`, komenda UART `b`).

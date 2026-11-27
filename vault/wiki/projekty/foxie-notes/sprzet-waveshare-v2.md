@@ -1,7 +1,7 @@
 ---
 title: Waveshare ESP32-S3-Touch-ePaper-1.54 V2
 slug: projekty/foxie-notes/sprzet-waveshare-v2
-updated_at: 2026-11-27T14:26:00Z
+updated_at: 2026-11-27T14:42:00Z
 tags: [sprzet, waveshare, esp32-s3, pinout]
 ---
 
@@ -27,7 +27,7 @@ Notatka referencyjna sprzętu dla [[projekty/foxie-notes/index|Foxie Notes]] (zg
 - **MicroSD (1-bit SDMMC):** `CLK=39`, `D0=40`, `CMD=41` (zweryfikowane na `COM5`: `sdMounted=1`; kolejka offline WAV w `/foxie_queue` z pull-up na `CMD`/`D0` i bezpiecznym `SD_MMC.end()` przed `deep_sleep`).
 - **Stabilność Wi-Fi przy HTTPS + e-Paper i rozmiar stosu `loopTask`:** na ESP32-S3 przy wysyłce HTTPS `WiFiClientSecure` (handshake mbedTLS ~4–4.5 KB stosu) nie mieści się na domyślnym stosie Arduino `8192 B`, jeśli na stosie leży dodatkowo bufor `b64Out[4096]` (powodowało to `Stack canary watchpoint triggered (loopTask)` i reset płytki podczas wysyłki). W `firmware/platformio.ini` ustawiono `-DARDUINO_LOOP_STACK_SIZE=16384`, a w `capture_client.cpp` przeniesiono `b64Out` i obiekty `WiFiClient`/`WiFiClientSecure` na stertę (`std::unique_ptr`), co daje > `12000 B` zapasu stosu podczas uploadu. Przed transferem TLS wyłączana jest przetwornica HV (`display.powerOff()`), radio ma `WiFi.setSleep(WIFI_PS_NONE)` w trakcie transferu i `WIFI_POWER_15dBm`. Po twardym resecie routery z 802.11w PMF (np. Orange FunBox) potrafią zwrócić `reason=208` (`Association refused too many times`); `connectToWifi()` odczekuje `2.5 s` (comeback window) i ponawia połączenie bez kolizji z auto-reconnect.
 - **Profil oszczędzania baterii (zweryfikowano na `COM5`):**
-  - Automatyczna hibernacja `deep_sleep` po **3 minutach** bezczynności (`INACTIVITY_SLEEP_MS = 180000`); w `deep_sleep` wszystkie linie active-LOW/zasilania (`PIN_PWR_HOLD=HIGH`, `PIN_EPD_PWR=HIGH`, `PIN_AUDIO_PWR=HIGH`, `PIN_AUDIO_PA_CTRL=LOW`, `PIN_LED_STATUS=HIGH`) są zablokowane przez `gpio_hold_en()` + `gpio_deep_sleep_hold_en()`, a ciche wybudzenia zegara RTC pracują przy **80 MHz** CPU.
+  - Automatyczna hibernacja `deep_sleep` po **3 minutach** bezczynności (`INACTIVITY_SLEEP_MS = 180000`) — automatycznie wstrzymywana przy aktywnym hoście USB (`usb_serial_jtag_is_connected()`, diag `usbHost=1`), aby port `COM` do flashowania/debugowania pozostał aktywny; w `deep_sleep` wszystkie linie active-LOW/zasilania (`PIN_PWR_HOLD=HIGH`, `PIN_EPD_PWR=HIGH`, `PIN_AUDIO_PWR=HIGH`, `PIN_AUDIO_PA_CTRL=LOW`, `PIN_LED_STATUS=HIGH`) są zablokowane przez `gpio_hold_en()` + `gpio_deep_sleep_hold_en()`, a ciche wybudzenia zegara RTC pracują przy **80 MHz** CPU.
   - **Power-gating ES8311 (`audio_recorder.cpp`):** szyna audio `PIN_AUDIO_PWR` oraz magistrala I²C są wyłączone w spoczynku i budzone wyłącznie na czas nagrywania (`wakeCodec()` / `powerDownCodec()`).
   - **On-demand MicroSD (`sd_queue.cpp`):** `SD_MMC` jest montowane tylko podczas zapisu/odczytu kolejki i odmontowywane po operacji (`suspend()`).
   - **Idle CPU + Wi-Fi Modem Sleep + e-Paper HV OFF:** w stanie `Ready` MCU pracuje na **80 MHz** z `WiFi.setSleep(WIFI_PS_MAX_MODEM)` (w trybie offline `WiFi.mode(WIFI_OFF)` z próbą co `60 s`), po każdym odświeżeniu ekranu wyłączana jest pompa HV (`display.powerOff()`), a odczyt napięcia baterii (`readBatteryMilliVolts()`) uśrednia 8 próbek ADC. Przy aktywnym transferze HTTPS/pogody profil przełącza się na `240 MHz` + `WIFI_PS_NONE`.
