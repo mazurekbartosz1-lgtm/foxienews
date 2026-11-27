@@ -1,13 +1,17 @@
 ---
 title: Dziennik zmian
 slug: log
-updated_at: 2026-11-27T13:55:00Z
+updated_at: 2026-11-27T14:26:00Z
 tags: [log]
 ---
 
 # Dziennik zmian (LLM Wiki & Rozwój Projektu)
 
 ## 2026-11-27
+- **Sygnał dźwiękowy `beep` ES8311 + NS4150B po zakończeniu nagrania (`firmware/` + `COM5`):**
+  - Przebudowano [`audio_recorder.h`](../../../firmware/include/audio_recorder.h) i [`audio_recorder.cpp`](../../../firmware/src/audio_recorder.cpp) na full-duplex I²S (`I2S_NUM_0`, jednoczesne `txHandle_` na `DOUT=45` i `rxHandle_` na `DIN=16`, wyciszenie DAC `0x31=0x60`/`0x32=0x00` w spoczynku i podczas nagrywania).
+  - Dodano beztrzaskowe odtwarzanie `playBeep()` / `playBeepInternal()` z `8 ms` fade-in/fade-out, sterowaniem wzmacniacza `PA_CTRL=46` przed/po ciszy DMA (`880 Hz -> 1175 Hz` dla `RecordDone`, `520 Hz` dla `RecordCancel` / zbyt krótkiego nagrania) oraz podpięto sygnał w [`main.cpp`](../../../firmware/src/main.cpp) (`finishRecordingAndDispatch`, anulowanie `PWR`, komenda UART `b`).
+  - Zbudowano (`RAM 17.1%` / `55996 B`, `Flash 37.0%` / `1236427 B`), sflashowano na `COM5` (`15.48 s`) i zweryfikowano na żywo (`[Diag] Beep played: OK`, testowe nagranie mikrofonu `[Diag] Test WAV: wav=65580 B, pcm=65536 B, dur=2048 ms, peak=668, rms=147`, `wifi=3`, `cpuMhz=80`, `sdMounted=1`, `stackFree=11968`).
 - **Eliminacja `502` na uploadzie z urządzenia (fallback modeli Gemini + retry GitHub) oraz Force Sync w firmware:**
   - Zdiagnozowano przyczynę błędów `502` podczas `POST /api/capture`: `gemini-3.8-flash` zwracał `503 UNAVAILABLE (high demand)` przy szczycie obciążenia Google bez mechanizmu fallbacku na zdrowe modele.
   - Dodano [`geminiRetry.ts`](../../../functions/src/services/geminiRetry.ts) z łańcuchem `gemini-3.8-flash` → `gemini-3-flash-preview` → `gemini-3.5-flash-lite` → `gemini-flash-lite-latest` i szybkim timeoutem `22–30 s`, podpięto go do [`gemini.ts`](../../../functions/src/services/gemini.ts) oraz wszystkich agentów chmurowych, a w [`github.ts`](../../../functions/src/services/github.ts) dodano retry dla `commitMarkdownToVault` (`37/37` testów pass).

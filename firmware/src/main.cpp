@@ -1372,8 +1372,8 @@ static void enterDeepSleepHibernation(const char* reason) {
 
 static void finishRecordingAndDispatch() {
   foxie_audio::CaptureStats stats;
-  audioRecorder.stopRecording(stats);
-  if (stats.pcmBytes < 9600) { // < 300 ms at 16 kHz, 16-bit mono
+  audioRecorder.stopRecording(stats, foxie_audio::BeepTone::RecordDone);
+  if (stats.pcmBytes < foxie_audio::MIN_VALID_PCM_BYTES) { // < 300 ms at 16 kHz, 16-bit mono
     Serial.println("[Foxie] Recording too short (<300 ms), discarded");
     enterState(DeviceState::Ready, true);
     return;
@@ -1578,7 +1578,7 @@ static void onPwrShortPress() {
   Serial.println("[Foxie] PWR short press");
   if (currentState == DeviceState::Recording) {
     foxie_audio::CaptureStats discarded;
-    audioRecorder.stopRecording(discarded);
+    audioRecorder.stopRecording(discarded, foxie_audio::BeepTone::RecordCancel);
     Serial.println("[Foxie] Recording cancelled by PWR");
     enterState(DeviceState::Ready, true);
     return;
@@ -1928,6 +1928,12 @@ void loop() {
                currentState != DeviceState::Uploading) {
       Serial.println("[Diag] Triggering force sync & refresh...");
       forceSyncAndRefresh();
+    } else if (ch == 'b' && !isSleeping &&
+               currentState != DeviceState::Recording &&
+               currentState != DeviceState::Uploading) {
+      bool ok = audioRecorder.playBeep(foxie_audio::BeepTone::RecordDone);
+      Serial.printf("[Diag] Beep played: %s\n", ok ? "OK" : "FAILED");
+      markUserActivity();
     }
   }
 
