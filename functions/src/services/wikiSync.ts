@@ -215,6 +215,7 @@ export async function syncGitHubPush(params: {
         title: page.title,
         summary: indexDescriptions.get(page.slug) || page.summary || page.title,
         tags: page.tags,
+        updatedAt: page.updatedAt,
       }))
       .sort((a, b) => a.slug.localeCompare(b.slug));
 

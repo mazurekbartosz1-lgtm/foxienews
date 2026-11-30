@@ -3,23 +3,45 @@ import { doc, onSnapshot } from "firebase/firestore";
 import {
   ArrowLeft,
   BookOpen,
+  Calendar,
   CalendarPlus,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Circle,
+  Clock,
   CornerDownRight,
   FlaskConical,
+  FolderPlus,
+  Layers,
   Loader2,
+  Pin,
   Search,
-  X,
 } from "lucide-react";
 import { triggerPlanForPage, triggerResearchForPage } from "../lib/api";
 import { db, normalizeSlug, slugToDocId } from "../lib/firebase";
+import {
+  deriveSpaces,
+  formatRelativeTimePl,
+  humanizeSpaceLabel,
+  isTechnicalFoxieDoc,
+  normalizeWebTag,
+  SYSTEM_TAGS,
+} from "../lib/formatters";
 import { MarkdownContent } from "../lib/markdown";
-import type { WikiIndexDoc, WikiIndexEntry, WikiPageDoc } from "../types";
+import type { TaskDoc, WikiIndexEntry, WikiPageDoc } from "../types";
 
 interface WikiViewProps {
   selectedSlug: string;
   onSelectSlug: (slug: string) => void;
+  pages: WikiPageDoc[];
+  indexEntries: WikiIndexEntry[];
+  tasks: TaskDoc[];
+  loadingIndex: boolean;
+  togglingIds: Record<string, boolean>;
+  onToggleTask: (task: TaskDoc) => void;
+  onOpenCreateModal: () => void;
+  isPageNew: (updatedAt?: string) => boolean;
 }
 
 type ParaGroup =
@@ -31,11 +53,14 @@ type ParaGroup =
   | "System";
 
 type CategoryFilter = "all" | Exclude<ParaGroup, "System">;
+type SortMode = "recent" | "categories";
 
 interface NestedWikiItem {
   entry: WikiIndexEntry;
   researchChild?: WikiIndexEntry;
 }
+
+const PINNED_SPACES_STORAGE_KEY = "foxie_pinned_spaces_v1";
 
 const CONTENT_GROUPS: Exclude<ParaGroup, "System">[] = [
   "Obszary",
@@ -55,7 +80,7 @@ function classifyGroup(slug: string): ParaGroup {
 }
 
 function formatBreadcrumb(slug: string): string {
-  if (!slug) return "Wiki";
+  if (!slug) return "Baza wiedzy";
   const parts = slug.split("/").filter(Boolean);
   const group = classifyGroup(slug);
   if (parts.length <= 1) return group;
@@ -67,22 +92,46 @@ function formatBreadcrumb(slug: string): string {
   return [group, ...tail].join(" › ");
 }
 
+function loadPinnedSpaces(): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(PINNED_SPACES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((s): s is string => typeof s === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 export const WikiView: React.FC<WikiViewProps> = ({
   selectedSlug,
   onSelectSlug,
+  pages,
+  indexEntries,
+  tasks,
+  loadingIndex,
+  togglingIds,
+  onToggleTask,
+  onOpenCreateModal,
+  isPageNew,
 }) => {
-  const [indexDoc, setIndexDoc] = useState<WikiIndexDoc | null>(null);
-  const [loadingIndex, setLoadingIndex] = useState(true);
-
+  const [sortMode, setSortMode] = useState<SortMode>("recent");
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
+  const [activeSpace, setActiveSpace] = useState<string | null>(null);
   const [activeTag, setActiveTag] = useState<string | null>(null);
+  const [pinnedSpaces, setPinnedSpaces] = useState<string[]>(() =>
+    loadPinnedSpaces(),
+  );
   const [search, setSearch] = useState("");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({
     Projekty: true,
     Zasoby: true,
   });
 
-  const [pageDoc, setPageDoc] = useState<WikiPageDoc | null>(null);
+  const [livePageDoc, setLivePageDoc] = useState<WikiPageDoc | null>(null);
   const [loadingPage, setLoadingPage] = useState(false);
   const [history, setHistory] = useState<string[]>([]);
   const [mobileShowReader, setMobileShowReader] = useState(Boolean(selectedSlug));
@@ -95,46 +144,35 @@ export const WikiView: React.FC<WikiViewProps> = ({
     isError?: boolean;
   } | null>(null);
 
-  useEffect(() => {
-    const unsub = onSnapshot(
-      doc(db, "wiki_meta", "index"),
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data() as WikiIndexDoc;
-          setIndexDoc(data);
-        } else {
-          setIndexDoc({ entries: [], updatedAt: "" });
-        }
-        setLoadingIndex(false);
-      },
-      () => {
-        setLoadingIndex(false);
-      },
-    );
-    return unsub;
-  }, []);
+  const pageBySlug = useMemo(
+    () => new Map(pages.map((p) => [p.slug, p])),
+    [pages],
+  );
 
-  const allEntries = indexDoc?.entries ?? [];
   const logEntry = useMemo(
-    () => allEntries.find((e) => e.slug === "log") ?? null,
-    [allEntries],
+    () => indexEntries.find((e) => e.slug === "log") ?? null,
+    [indexEntries],
   );
   const contentEntries = useMemo(
-    () => allEntries.filter((e) => classifyGroup(e.slug) !== "System"),
-    [allEntries],
+    () => indexEntries.filter((e) => classifyGroup(e.slug) !== "System"),
+    [indexEntries],
   );
   const slugSet = useMemo(
-    () => new Set(allEntries.map((e) => e.slug)),
-    [allEntries],
+    () => new Set(indexEntries.map((e) => e.slug)),
+    [indexEntries],
   );
 
   const activeSlug = useMemo(() => {
     if (selectedSlug) return selectedSlug;
-    const preferred =
-      contentEntries.find((e) => e.slug.startsWith("obszary/")) ??
-      contentEntries.find((e) => e.slug.startsWith("pomysly/")) ??
-      contentEntries[0];
-    return preferred?.slug ?? logEntry?.slug ?? "";
+    const recentPersonal = [...contentEntries]
+      .filter((e) => !isTechnicalFoxieDoc(e.slug) && !e.slug.endsWith("/research"))
+      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+    return (
+      recentPersonal[0]?.slug ??
+      contentEntries[0]?.slug ??
+      logEntry?.slug ??
+      ""
+    );
   }, [selectedSlug, contentEntries, logEntry]);
 
   // Auto-expand the group containing the currently active page
@@ -148,7 +186,7 @@ export const WikiView: React.FC<WikiViewProps> = ({
 
   useEffect(() => {
     if (!activeSlug) {
-      setPageDoc(null);
+      setLivePageDoc(null);
       return;
     }
 
@@ -158,16 +196,18 @@ export const WikiView: React.FC<WikiViewProps> = ({
     const unsub = onSnapshot(
       doc(db, "wiki_pages", docId),
       (snap) => {
-        setPageDoc(snap.exists() ? (snap.data() as WikiPageDoc) : null);
+        setLivePageDoc(snap.exists() ? (snap.data() as WikiPageDoc) : null);
         setLoadingPage(false);
       },
       () => {
-        setPageDoc(null);
+        setLivePageDoc(null);
         setLoadingPage(false);
       },
     );
     return unsub;
   }, [activeSlug]);
+
+  const pageDoc = livePageDoc ?? pageBySlug.get(activeSlug) ?? null;
 
   const navigateToSlug = (nextSlug: string) => {
     if (!nextSlug || nextSlug === activeSlug) {
@@ -191,7 +231,47 @@ export const WikiView: React.FC<WikiViewProps> = ({
     setMobileShowReader(false);
   };
 
-  // Counts per PARA category (excluding nested */research duplicates so counts match topics)
+  const togglePinSpace = (tagOrSpace: string) => {
+    const clean = normalizeWebTag(tagOrSpace);
+    if (!clean) return;
+    setPinnedSpaces((prev) => {
+      const next = prev.includes(clean)
+        ? prev.filter((s) => s !== clean)
+        : [...prev, clean];
+      try {
+        window.localStorage.setItem(PINNED_SPACES_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const derivedSpaces = useMemo(() => {
+    const auto = deriveSpaces(contentEntries);
+    const byValue = new Map(auto.map((s) => [s.filterValue, s]));
+    for (const pinned of pinnedSpaces) {
+      if (!byValue.has(pinned)) {
+        byValue.set(pinned, {
+          id: `pin:${pinned}`,
+          label: humanizeSpaceLabel(pinned),
+          kind: "tag",
+          filterValue: pinned,
+          count: 0,
+        });
+      }
+    }
+    const list = Array.from(byValue.values());
+    list.sort((a, b) => {
+      const aPinned = pinnedSpaces.includes(a.filterValue) ? 0 : 1;
+      const bPinned = pinnedSpaces.includes(b.filterValue) ? 0 : 1;
+      if (aPinned !== bPinned) return aPinned - bPinned;
+      return b.count - a.count || a.label.localeCompare(b.label, "pl");
+    });
+    return list;
+  }, [contentEntries, pinnedSpaces]);
+
+  // Counts per PARA category (excluding nested */research duplicates)
   const categoryCounts = useMemo(() => {
     const counts: Record<CategoryFilter, number> = {
       all: 0,
@@ -226,8 +306,9 @@ export const WikiView: React.FC<WikiViewProps> = ({
       ) {
         continue;
       }
-      for (const tag of entry.tags) {
-        if (tag === "research" || tag === "log") continue;
+      for (const raw of entry.tags ?? []) {
+        const tag = normalizeWebTag(raw);
+        if (!tag || SYSTEM_TAGS.has(tag) || tag === "research") continue;
         freq.set(tag, (freq.get(tag) ?? 0) + 1);
       }
     }
@@ -237,8 +318,7 @@ export const WikiView: React.FC<WikiViewProps> = ({
       .map(([tag]) => tag);
   }, [contentEntries, categoryFilter]);
 
-  // Build grouped + nested sidebar structure
-  const groupedItems = useMemo(() => {
+  const { recentItems, groupedItems } = useMemo(() => {
     const q = search.trim().toLowerCase();
     const matchesFilters = (entry: WikiIndexEntry) => {
       if (
@@ -247,7 +327,14 @@ export const WikiView: React.FC<WikiViewProps> = ({
       ) {
         return false;
       }
-      if (activeTag && !entry.tags.includes(activeTag)) {
+      if (activeSpace) {
+        const segs = entry.slug.toLowerCase().split("/");
+        const spaceMatch =
+          segs[1] === activeSpace ||
+          entry.tags.some((t) => normalizeWebTag(t) === activeSpace);
+        if (!spaceMatch) return false;
+      }
+      if (activeTag && !entry.tags.some((t) => normalizeWebTag(t) === activeTag)) {
         return false;
       }
       if (!q) return true;
@@ -273,6 +360,7 @@ export const WikiView: React.FC<WikiViewProps> = ({
       standaloneEntries.push(entry);
     }
 
+    const recent: NestedWikiItem[] = [];
     const map = new Map<Exclude<ParaGroup, "System">, NestedWikiItem[]>();
     for (const g of CONTENT_GROUPS) map.set(g, []);
 
@@ -284,17 +372,36 @@ export const WikiView: React.FC<WikiViewProps> = ({
       const childMatch = child ? matchesFilters(child) : false;
 
       if (!parentMatch && !childMatch) continue;
-      map.get(grp)?.push({ entry, researchChild: child });
+      const item: NestedWikiItem = { entry, researchChild: child };
+      map.get(grp)?.push(item);
+
+      if (!q && !activeSpace && !activeTag && categoryFilter === "all") {
+        if (!isTechnicalFoxieDoc(entry.slug)) {
+          recent.push(item);
+        }
+      } else {
+        recent.push(item);
+      }
     }
 
-    // Dziennik newest first
+    recent.sort((a, b) => {
+      const aTs = a.entry.updatedAt || a.researchChild?.updatedAt || "";
+      const bTs = b.entry.updatedAt || b.researchChild?.updatedAt || "";
+      if (aTs !== bTs) return bTs.localeCompare(aTs);
+      return a.entry.title.localeCompare(b.entry.title, "pl");
+    });
+
+    // Dziennik newest first inside category tree
     map.get("Dziennik")?.sort((a, b) => b.entry.slug.localeCompare(a.entry.slug));
 
-    return map;
-  }, [contentEntries, slugSet, categoryFilter, activeTag, search]);
+    return { recentItems: recent, groupedItems: map };
+  }, [contentEntries, slugSet, categoryFilter, activeSpace, activeTag, search]);
 
   const forceExpanded =
-    categoryFilter !== "all" || activeTag !== null || search.trim().length > 0;
+    categoryFilter !== "all" ||
+    activeSpace !== null ||
+    activeTag !== null ||
+    search.trim().length > 0;
 
   // Contextual parent / child link in Reader header
   const siblingLink = useMemo<{ slug: string; label: string } | null>(() => {
@@ -312,6 +419,19 @@ export const WikiView: React.FC<WikiViewProps> = ({
     }
     return null;
   }, [activeSlug, slugSet]);
+
+  // Tasks-in-Context for active page
+  const pageTasks = useMemo(
+    () =>
+      tasks
+        .filter((t) => t.sourceSlug === activeSlug)
+        .sort((a, b) => Number(a.completed) - Number(b.completed)),
+    [tasks, activeSlug],
+  );
+  const openPageTasksCount = useMemo(
+    () => pageTasks.filter((t) => !t.completed).length,
+    [pageTasks],
+  );
 
   const handleRunResearch = async () => {
     if (!pageDoc?.path) return;
@@ -369,6 +489,72 @@ export const WikiView: React.FC<WikiViewProps> = ({
     setCollapsedGroups((prev) => ({ ...prev, [group]: !prev[group] }));
   };
 
+  const renderWikiListItem = ({ entry, researchChild }: NestedWikiItem) => {
+    const isSelected = entry.slug === activeSlug;
+    const isChildSelected = researchChild?.slug === activeSlug;
+    const isNew = isPageNew(entry.updatedAt);
+
+    return (
+      <li key={entry.slug} className="space-y-1">
+        <button
+          type="button"
+          onClick={() => navigateToSlug(entry.slug)}
+          className={`w-full rounded-xl px-2.5 py-2 text-left transition ${
+            isSelected
+              ? "bg-[#1C1A18] text-[#FAF9F5]"
+              : "text-[#2A2622] hover:bg-[#F2EFE8]"
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <p className="text-sm font-medium leading-snug">{entry.title}</p>
+            <div className="flex shrink-0 items-center gap-1 pt-0.5">
+              {isNew && (
+                <span
+                  className="h-2 w-2 rounded-full bg-[#C66A3D]"
+                  title="Zaktualizowano od ostatniej wizyty"
+                />
+              )}
+              {entry.updatedAt && (
+                <span
+                  className={`font-mono-meta text-[10px] ${
+                    isSelected ? "text-[#D4CEC2]" : "text-[#8E887E]"
+                  }`}
+                >
+                  {formatRelativeTimePl(entry.updatedAt)}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {entry.summary && entry.summary !== entry.title && (
+            <p
+              className={`mt-0.5 line-clamp-1 text-[11px] ${
+                isSelected ? "text-[#D4CEC2]" : "text-[#8E887E]"
+              }`}
+            >
+              {entry.summary}
+            </p>
+          )}
+        </button>
+
+        {researchChild && (
+          <button
+            type="button"
+            onClick={() => navigateToSlug(researchChild.slug)}
+            className={`ml-3 flex w-[calc(100%-0.75rem)] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+              isChildSelected
+                ? "bg-[#FAF0E6] font-medium text-[#9A4720] ring-1 ring-[#DEC9B5]"
+                : "text-[#6B655C] hover:bg-[#F2EFE8] hover:text-[#1C1A18]"
+            }`}
+          >
+            <CornerDownRight className="h-3 w-3 shrink-0 text-[#C66A3D]" />
+            <span className="truncate">Raport Research</span>
+          </button>
+        )}
+      </li>
+    );
+  };
+
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
       {/* Left Sidebar: Organized Wiki Navigation */}
@@ -378,104 +564,218 @@ export const WikiView: React.FC<WikiViewProps> = ({
         }`}
       >
         <div className="rounded-2xl border border-[#E4DFD4] bg-[#FCFBF8] p-4 shadow-[0_2px_12px_rgba(28,26,24,0.02)]">
-          {/* Search */}
-          <div className="relative">
-            <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-[#9E978B]" />
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Szukaj w Wiki..."
-              className="w-full rounded-xl border border-[#E4DFD4] bg-white py-2 pr-3 pl-9 text-xs text-[#1C1A18] placeholder-[#A8A29A] outline-none focus:border-[#9A4720]"
-            />
-          </div>
-
-          {/* Category Filter Pills */}
-          <div className="mt-3 flex flex-wrap items-center gap-1">
+          {/* Search + New Category/Topic Button */}
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-[#9E978B]" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Szukaj w Bazie wiedzy..."
+                className="w-full rounded-xl border border-[#E4DFD4] bg-white py-2 pr-3 pl-9 text-xs text-[#1C1A18] placeholder-[#A8A29A] outline-none focus:border-[#9A4720]"
+              />
+            </div>
             <button
               type="button"
-              onClick={() => {
-                setCategoryFilter("all");
-                setActiveTag(null);
-              }}
-              className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
-                categoryFilter === "all"
-                  ? "bg-[#1C1A18] text-[#FAF9F5]"
-                  : "text-[#6B655C] hover:bg-[#EFECE3]"
-              }`}
+              onClick={onOpenCreateModal}
+              title="Dodaj nową kategorię lub temat"
+              className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[#1C1A18] px-3 py-2 text-xs font-medium text-[#FAF9F5] transition hover:bg-[#33302B]"
             >
-              Wszystkie ({categoryCounts.all})
+              <FolderPlus className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Nowa</span>
             </button>
-            {CONTENT_GROUPS.map((grp) => {
-              const count = categoryCounts[grp];
-              const active = categoryFilter === grp;
-              return (
-                <button
-                  key={grp}
-                  type="button"
-                  onClick={() => setCategoryFilter(active ? "all" : grp)}
-                  className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
-                    active
-                      ? "bg-[#1C1A18] text-[#FAF9F5]"
-                      : count === 0
-                        ? "text-[#B8B1A5]"
-                        : "text-[#6B655C] hover:bg-[#EFECE3]"
-                  }`}
-                >
-                  {grp} ({count})
-                </button>
-              );
-            })}
           </div>
+
+          {/* Sort Mode Toggle: Ostatnio zmienione (default) vs Kategorie */}
+          <div className="mt-3 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1 rounded-xl border border-[#E4DFD4] bg-[#F7F5F0] p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setSortMode("recent")}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
+                  sortMode === "recent"
+                    ? "bg-[#1C1A18] text-[#FAF9F5]"
+                    : "text-[#6B655C] hover:text-[#1C1A18]"
+                }`}
+              >
+                <Clock className="h-3 w-3" />
+                Ostatnie
+              </button>
+              <button
+                type="button"
+                onClick={() => setSortMode("categories")}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
+                  sortMode === "categories"
+                    ? "bg-[#1C1A18] text-[#FAF9F5]"
+                    : "text-[#6B655C] hover:text-[#1C1A18]"
+                }`}
+              >
+                <Layers className="h-3 w-3" />
+                Kategorie
+              </button>
+            </div>
+
+            {(activeSpace || activeTag || categoryFilter !== "all") && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCategoryFilter("all");
+                  setActiveSpace(null);
+                  setActiveTag(null);
+                }}
+                className="font-mono-meta text-[11px] text-[#9A4720] hover:underline"
+              >
+                Resetuj filtry
+              </button>
+            )}
+          </div>
+
+          {/* Custom Spaces / Pinned Categories */}
+          {derivedSpaces.length > 0 && (
+            <div className="mt-3">
+              <p className="font-mono-meta mb-1.5 text-[10px] uppercase tracking-[0.16em] text-[#8E887E]">
+                Twoje kategorie i tematy
+              </p>
+              <div className="flex flex-wrap gap-1">
+                {derivedSpaces.map((sp) => {
+                  const active = activeSpace === sp.filterValue;
+                  const pinned = pinnedSpaces.includes(sp.filterValue);
+                  return (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      onClick={() =>
+                        setActiveSpace(active ? null : sp.filterValue)
+                      }
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                        active
+                          ? "border-[#C66A3D] bg-[#FAF0E6] text-[#9A4720]"
+                          : "border-[#E4DFD4] bg-white text-[#5C574F] hover:border-[#C9C1B2]"
+                      }`}
+                    >
+                      {pinned && <Pin className="h-2.5 w-2.5 text-[#C66A3D]" />}
+                      {sp.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* PARA Category Filter Pills (shown in Categories mode or when filtering) */}
+          {sortMode === "categories" && (
+            <div className="mt-3 flex flex-wrap items-center gap-1 border-t border-[#ECE7DD]/70 pt-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setCategoryFilter("all");
+                  setActiveTag(null);
+                }}
+                className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                  categoryFilter === "all"
+                    ? "bg-[#1C1A18] text-[#FAF9F5]"
+                    : "text-[#6B655C] hover:bg-[#EFECE3]"
+                }`}
+              >
+                Wszystkie ({categoryCounts.all})
+              </button>
+              {CONTENT_GROUPS.map((grp) => {
+                const count = categoryCounts[grp];
+                const active = categoryFilter === grp;
+                return (
+                  <button
+                    key={grp}
+                    type="button"
+                    onClick={() => setCategoryFilter(active ? "all" : grp)}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                      active
+                        ? "bg-[#1C1A18] text-[#FAF9F5]"
+                        : count === 0
+                          ? "text-[#B8B1A5]"
+                          : "text-[#6B655C] hover:bg-[#EFECE3]"
+                    }`}
+                  >
+                    {grp} ({count})
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {/* Dynamic Tag Filter Strip */}
           {availableTags.length > 0 && (
             <div className="mt-2.5 flex flex-wrap items-center gap-1 border-t border-[#ECE7DD]/70 pt-2.5">
               {availableTags.map((tag) => {
                 const active = activeTag === tag;
+                const isPinned = pinnedSpaces.includes(tag);
                 return (
-                  <button
+                  <span
                     key={tag}
-                    type="button"
-                    onClick={() => setActiveTag(active ? null : tag)}
-                    className={`font-mono-meta rounded-md border px-1.5 py-0.5 text-[10px] transition ${
+                    className={`inline-flex items-center rounded-md border text-[10px] transition ${
                       active
                         ? "border-[#C66A3D] bg-[#FAF0E6] text-[#9A4720]"
-                        : "border-[#E4DFD4] bg-white text-[#6B655C] hover:border-[#C9C1B2]"
+                        : "border-[#E4DFD4] bg-white text-[#6B655C]"
                     }`}
                   >
-                    #{tag}
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTag(active ? null : tag)}
+                      className="font-mono-meta px-1.5 py-0.5 hover:text-[#1C1A18]"
+                    >
+                      #{tag}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => togglePinSpace(tag)}
+                      title={
+                        isPinned
+                          ? "Odepnij z moich kategorii"
+                          : "Przypnij do moich kategorii"
+                      }
+                      className={`pr-1 ${
+                        isPinned
+                          ? "text-[#C66A3D]"
+                          : "text-[#C9C1B2] hover:text-[#9A4720]"
+                      }`}
+                    >
+                      <Pin className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
                 );
               })}
-              {activeTag && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTag(null)}
-                  className="font-mono-meta inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] text-[#9A4720] hover:underline"
-                >
-                  <X className="h-2.5 w-2.5" />
-                  Wyczyść
-                </button>
-              )}
             </div>
           )}
 
-          {/* Grouped Tree List */}
+          {/* Content List */}
           {loadingIndex ? (
             <div className="mt-4 flex items-center gap-2 text-xs text-[#7A756D]">
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
               Ładowanie spisu treści...
             </div>
+          ) : sortMode === "recent" ? (
+            <div className="mt-3 max-h-[58vh] space-y-1 overflow-y-auto pr-1">
+              {recentItems.length === 0 ? (
+                <p className="py-6 text-center text-xs text-[#8E887E]">
+                  Brak stron pasujących do wybranych filtrów.
+                </p>
+              ) : (
+                <ul className="space-y-1">{recentItems.map(renderWikiListItem)}</ul>
+              )}
+            </div>
           ) : (
-            <div className="mt-3 max-h-[62vh] space-y-3 overflow-y-auto pr-1">
+            <div className="mt-3 max-h-[58vh] space-y-3 overflow-y-auto pr-1">
               {CONTENT_GROUPS.map((group) => {
                 const items = groupedItems.get(group) ?? [];
                 if (items.length === 0) return null;
-                const isCollapsed = !forceExpanded && Boolean(collapsedGroups[group]);
+                const isCollapsed =
+                  !forceExpanded && Boolean(collapsedGroups[group]);
 
                 return (
-                  <div key={group} className="border-t border-[#ECE7DD]/70 pt-2.5 first:border-t-0 first:pt-0">
+                  <div
+                    key={group}
+                    className="border-t border-[#ECE7DD]/70 pt-2.5 first:border-t-0 first:pt-0"
+                  >
                     <button
                       type="button"
                       onClick={() => toggleGroupCollapse(group)}
@@ -496,59 +796,13 @@ export const WikiView: React.FC<WikiViewProps> = ({
 
                     {!isCollapsed && (
                       <ul className="mt-1 space-y-1">
-                        {items.map(({ entry, researchChild }) => {
-                          const isSelected = entry.slug === activeSlug;
-                          const isChildSelected = researchChild?.slug === activeSlug;
-
-                          return (
-                            <li key={entry.slug} className="space-y-1">
-                              <button
-                                type="button"
-                                onClick={() => navigateToSlug(entry.slug)}
-                                className={`w-full rounded-xl px-2.5 py-2 text-left transition ${
-                                  isSelected
-                                    ? "bg-[#1C1A18] text-[#FAF9F5]"
-                                    : "text-[#2A2622] hover:bg-[#F2EFE8]"
-                                }`}
-                              >
-                                <p className="text-sm font-medium leading-snug">
-                                  {entry.title}
-                                </p>
-                                {entry.summary && entry.summary !== entry.title && (
-                                  <p
-                                    className={`mt-0.5 line-clamp-1 text-[11px] ${
-                                      isSelected ? "text-[#D4CEC2]" : "text-[#8E887E]"
-                                    }`}
-                                  >
-                                    {entry.summary}
-                                  </p>
-                                )}
-                              </button>
-
-                              {researchChild && (
-                                <button
-                                  type="button"
-                                  onClick={() => navigateToSlug(researchChild.slug)}
-                                  className={`ml-3 flex w-[calc(100%-0.75rem)] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
-                                    isChildSelected
-                                      ? "bg-[#FAF0E6] font-medium text-[#9A4720] ring-1 ring-[#DEC9B5]"
-                                      : "text-[#6B655C] hover:bg-[#F2EFE8] hover:text-[#1C1A18]"
-                                  }`}
-                                >
-                                  <CornerDownRight className="h-3 w-3 shrink-0 text-[#C66A3D]" />
-                                  <span className="truncate">Raport Research</span>
-                                </button>
-                              )}
-                            </li>
-                          );
-                        })}
+                        {items.map(renderWikiListItem)}
                       </ul>
                     )}
                   </div>
                 );
               })}
 
-              {/* Empty search state */}
               {CONTENT_GROUPS.every(
                 (g) => (groupedItems.get(g)?.length ?? 0) === 0,
               ) && (
@@ -579,7 +833,7 @@ export const WikiView: React.FC<WikiViewProps> = ({
         </div>
       </aside>
 
-      {/* Right Pane: Calmer Article Reader */}
+      {/* Right Pane: Article Reader + Tasks-in-Context */}
       <section
         className={`lg:col-span-8 ${
           mobileShowReader ? "block" : "hidden lg:block"
@@ -679,7 +933,7 @@ export const WikiView: React.FC<WikiViewProps> = ({
             </div>
           )}
 
-          {loadingPage ? (
+          {loadingPage && !pageDoc ? (
             <div className="flex items-center gap-2 py-8 text-sm text-[#7A756D]">
               <Loader2 className="h-4 w-4 animate-spin" />
               Wczytywanie strony Wiki...
@@ -695,13 +949,14 @@ export const WikiView: React.FC<WikiViewProps> = ({
             <article className="max-w-3xl">
               <div className="mb-5 flex flex-wrap items-center gap-1.5">
                 {pageDoc.tags.map((tag) => {
-                  const selected = activeTag === tag;
+                  const clean = normalizeWebTag(tag);
+                  const selected = activeTag === clean;
                   return (
                     <button
                       key={tag}
                       type="button"
                       onClick={() =>
-                        setActiveTag((prev) => (prev === tag ? null : tag))
+                        setActiveTag((prev) => (prev === clean ? null : clean))
                       }
                       className={`font-mono-meta rounded px-2 py-0.5 text-[11px] transition ${
                         selected
@@ -715,10 +970,62 @@ export const WikiView: React.FC<WikiViewProps> = ({
                 })}
                 {pageDoc.updatedAt && (
                   <span className="font-mono-meta ml-auto text-[11px] text-[#8E887E]">
-                    Aktualizacja: {pageDoc.updatedAt.slice(0, 10)}
+                    Aktualizacja: {formatRelativeTimePl(pageDoc.updatedAt)} (
+                    {pageDoc.updatedAt.slice(0, 10)})
                   </span>
                 )}
               </div>
+
+              {/* Tasks-in-Context Box (Capacities-inspired) */}
+              {pageTasks.length > 0 && (
+                <div className="mb-6 rounded-2xl border border-[#E4DFD4] bg-[#F7F5F0] p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="font-mono-meta text-[11px] font-medium uppercase tracking-[0.14em] text-[#5C574F]">
+                      Zadania w tym temacie ({openPageTasksCount} otwartych)
+                    </p>
+                  </div>
+                  <ul className="mt-2.5 space-y-2">
+                    {pageTasks.map((task) => {
+                      const busy = Boolean(togglingIds[task.id]);
+                      return (
+                        <li key={task.id} className="flex items-start gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => onToggleTask(task)}
+                            disabled={busy}
+                            className="mt-0.5 shrink-0 text-[#7A756D] hover:text-[#2F5D50]"
+                          >
+                            {busy ? (
+                              <Loader2 className="h-4 w-4 animate-spin text-[#9A4720]" />
+                            ) : task.completed ? (
+                              <CheckCircle2 className="h-4 w-4 text-[#2F5D50]" />
+                            ) : (
+                              <Circle className="h-4 w-4" />
+                            )}
+                          </button>
+                          <div className="min-w-0 flex-1">
+                            <span
+                              className={`text-sm ${
+                                task.completed
+                                  ? "text-[#8E887E] line-through"
+                                  : "text-[#1C1A18]"
+                              }`}
+                            >
+                              {task.text}
+                            </span>
+                            {task.dueDate && (
+                              <span className="font-mono-meta ml-2 inline-flex items-center gap-1 rounded bg-white px-1.5 py-0.5 text-[10px] text-[#9A4720]">
+                                <Calendar className="h-2.5 w-2.5" />
+                                {task.dueDate}
+                              </span>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
 
               <MarkdownContent
                 markdown={pageDoc.markdown}

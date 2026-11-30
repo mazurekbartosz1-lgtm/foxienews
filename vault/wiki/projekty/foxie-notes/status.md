@@ -1,7 +1,7 @@
 ---
 title: Status projektu i handoff (Foxie Notes)
 slug: projekty/foxie-notes/status
-updated_at: 2026-11-30T17:16:00Z
+updated_at: 2026-11-30T17:32:00Z
 tags: [status, handoff, foxie-notes, workflow]
 ---
 
@@ -48,12 +48,18 @@ Ten dokument jest głównym punktem wejścia po otwarciu nowego okna kontekstowe
    - **Cykl życia zadań, `POST /api/tasks/toggle`, wykluczenie `research.md` oraz autonomiczny Agent Zamykacz Zadań (`taskReconciler.ts` + `inboxOrganizer.ts` + `googleWorkspace.ts`):** `syncGitHubPush` nie zasila już kolekcji `tasks` z `**/research.md`, `index.md` ani `log.md`; `POST /api/tasks/toggle` odhacza zadania z UI i automatycznie zamyka powiązane wpisy w Google Tasks + przypomnienia w Google Calendar; wielokanałowe czyszczenie obejmuje wszystkie systemy naraz (Wiki + Firestore + Google Tasks + Google Calendar + przekreślanie rozliczonych ID w `## Synchronizacja Google` bez usuwania przyszłych wizyt): (1) Organizator czyta treść notatek i bieżące zadania/kalendarz Google (`completedTaskRefs`, `completeGoogleTasks`, `cancelCalendarEvents`) i od razu synchronizuje Firestore, (2) webhook GitHub po `docs(vault):` uruchamia `runTaskReconcilerAgent`, (3) dwukierunkowy sync z Google Tasks (`completeTask`, `listTasks`), (4) `taskReconciler` (`every 60 minutes`) analizuje także treść stron tematycznych (np. `toyota.md`) i czyści przeterminowane/wykonane wydarzenia z Google Calendar (`deleteCalendarEvent`) oraz zadania Google Tasks, oraz (5) `POST /api/agents/reconcile-tasks`. Zweryfikowano na żywo (`200 OK`, zamknięto zadanie w `toyota.md`, 3 zadania Google Tasks i usunięto wydarzenie `Telefon do Toyota Carter Gdańsk`, zachowując przyszłą wizytę `Wizyta w Toyocie`).
    - **Odporność na `502` / przeciążenia Gemini (`geminiRetry.ts` + `github.ts`):** Wszystkie wywołania Gemini (`POST /api/capture` audio oraz agenci chmurowi) korzystają ze wspólnego wrappera `callGeminiWithFallback` z limitem czasu na próbę (`22–30 s`) i automatycznym łańcuchem fallbacku modeli **`gemini-3.8-flash` → `gemini-3-flash-preview` → `gemini-3.5-flash-lite` → `gemini-flash-lite-latest`**, a `commitMarkdownToVault` ma retry przy przejściowych błędach GitHuba.
    - **Dwuetapowe odrzucanie pustych i śmieciowych nagrań (`gemini.ts`, `app.ts`, `inboxOrganizer.ts`):** Warstwa 1 w `POST /api/capture` analizuje ciszę PCM16 WAV (`analyzeWavSilence`) oraz beztreściowe transkrypcje (`isMeaninglessCaptureText` / `isEmpty` w promptcie audio) i zwraca `HTTP 200` (`discarded: true`, bez tworzenia pliku w `raw/inbox/`, co bezpiecznie opróżnia kolejkę SD na urządzeniu). Warstwa 2 w `inboxOrganizer.ts` (`detectEmptyInboxNote` + intent `discard`) usuwa osierocone puste/szumowe pliki z `raw/inbox/` bez tworzenia stron w `wiki/`, wpisów w `wiki/log.md` ani kopii w `raw/processed/`. Ponadto `buildCaptureMarkdown` i `inboxOrganizer.ts` zachowują jawną kategorię `category:` oraz niestandardowe tagi użytkownika (np. `offroad`).
-   - Testy jednostkowe i integracyjne (`npm --prefix functions test`) przechodzą w `43/43` przypadkach (`tsc` + `node --test`).
+   - **API dla nowego UX web (`app.ts` + `wikiSync.ts`):** dodano `GET /api/calendar/upcoming` (wydarzenia z Google Calendar z flagą `allDay`) oraz `POST /api/wiki/create` (natychmiastowe tworzenie nowych kategorii/tematów/stron i dniówek w GitHub + Firestore wraz z aktualizacją `wiki/index.md` i `wiki/log.md`), a `syncGitHubPush` zapisuje `updatedAt` w `wiki_meta/index`.
+   - Testy jednostkowe i integracyjne (`npm --prefix functions test`) przechodzą w `46/46` przypadkach (`tsc` + `node --test`).
 
-4. **Aplikacja Webowa (`web/`, Etap 2B — opublikowana na Vercel):**
-   - React + Vite + Tailwind v4 w papierowej estetyce *yourmoments* (`#F7F5F0`, `Lora`, `JetBrains Mono`).
+4. **Aplikacja Webowa (`web/`, Etap 2B + Redesign UX — opublikowana na Vercel):**
+   - React + Vite + Tailwind v4 w papierowej estetyce *yourmoments* (`#F7F5F0`, `Lora`, `JetBrains Mono`) oparta o wspólny hook real-time [`useVaultData.ts`](../../../web/src/lib/useVaultData.ts).
    - Ekran logowania Google (`LoginPage.tsx` + `firebase.ts`) z blokadą dostępu poza `ALLOWED_USER_EMAIL` oraz obsługą `auth/unauthorized-domain` dla Vercel.
-   - Zakładka **Do zrobienia** (`TasksView.tsx`: zwijany Quick Capture na `POST /api/capture` z wyborem kategorii PARA `Auto (AI) / Obszar / Pomysł / Projekt / Zasób / Dziennik`, przyciskiem **`+ Nowy tag`** z trwałym zapisem w `localStorage` i podpowiedziami tagów z vaulta, klikalne checkboxy podpięte pod `POST /api/tasks/toggle` z optymistycznym stanem, filtry statusu, kategorii PARA i `#tagów` oraz zwijane karty zgrupowane według tematów/stron z tytułami z `wiki_meta/index`), **Wiki** (`WikiView.tsx`: filtry kategorii `Obszary`/`Pomysły`/`Dziennik`/`Projekty`/`Zasoby`, dynamiczne tagi, zagnieżdżanie raportów `↳ Raport Research` pod notatką główną, zwijane grupy PARA, czytelne ścieżki i linki powrotne, akcje Research / Google Sync) oraz **Agenci** (`AgentsActivityView.tsx`: podgląd `inbox_jobs` wraz z wpisami `discard`, batch organizer, przyciski **Ogrodnik Wiki** i **Przegląd tygodniowy** oraz formularz **Polecenie dla Kuratora Wiki** z klikalnymi wynikowymi `[[slug]]`). Build `npm --prefix web run build` OK (`6.41 s`).
+   - **Nowa architektura nawigacji (`App.tsx`):**
+     - **Dziś (`TodayView.tsx`, domyślny ekran startowy):** Daily Hub z osią „Ostatnio zaktualizowane notatki” (`NOWE` od ostatniej wizyty w `localStorage`), przełącznikiem `Moje notatki / Wszystkie`, podglądem nadchodzących wydarzeń Google Calendar (7 dni), priorytetami zadań oraz inline Quick Capture z `+ Nowy tag` i wyborem kategorii.
+     - **Kalendarz (`CalendarView.tsx`):** miesięczna siatka + widok dnia łączący wydarzenia z Google Calendar (`GET /api/calendar/upcoming`), zadania z `@due`, wpisy `dziennik/YYYY-MM-DD` (z przyciskiem `Utwórz dziennik`) oraz agendę na najbliższe 14 dni.
+     - **Baza wiedzy (`WikiView.tsx` + `CreateWikiModal.tsx`):** przycisk **`+ Nowa kategoria / temat`** (`POST /api/wiki/create`), domyślne sortowanie **Ostatnie** (`updatedAt` malejąco) oraz tryb **Kategorie** (PARA), przypinane własne kategorie/tematy (`localStorage`), boks **Zadania w tym temacie** (*Tasks-in-Context*) z klikalnymi checkboxami nad treścią strony, zagnieżdżanie raportów `↳ Raport Research` oraz akcje Research / Google Sync.
+     - **Do zrobienia (`TasksView.tsx`):** zwijany Quick Capture (`+ Nowy tag` + wybór kategorii PARA), klikalne checkboxy (`POST /api/tasks/toggle`), filtry statusu, kategorii i `#tagów`, zwijane grupy po tematach.
+     - **Globalne `Ctrl+K` (`CommandPalette.tsx`) + wyciszeni `Agenci` (`AgentsActivityView.tsx`):** szybkie skoki do stron/zadań/akcji z klawiatury oraz cichy przycisk statusu agentów z kropką sygnalizującą błędy/przetwarzanie. Build `npm --prefix web run build` OK (`14.15 s`).
    - Konfiguracja Vercel w [`vercel.json`](../../../vercel.json) i [`web/vercel.json`](../../../web/vercel.json) (rewrite `/api/*` -> Cloud Function `api` + SPA fallback), lokalny gitignorowany `web/.env.local`.
 
 ## Kluczowe decyzje i pułapki
@@ -71,10 +77,9 @@ Ten dokument jest głównym punktem wejścia po otwarciu nowego okna kontekstowe
 
 ## Następny krok (Next Action)
 
-1. **Priorytet 1 — Redesign architektury UX aplikacji webowej (`web/`) oraz cotygodniowy mailing z podsumowaniem:**
-   - W aktywnej checkliście [[projekty/foxie-notes/zadania/etap-3-ux-i-stabilnosc|etap-3-ux-i-stabilnosc.md]] wdrożono obowiązkowe odświeżanie obu repozytoriów (`foxienews` + `obsydianandwiki`) przy wznowieniu oraz poszerzono `npm run vault:overview` o ostatnie commity i ostatnio zaktualizowane strony.
-   - Otwarte zadania do realizacji:
-     - **Redesign architektury UX aplikacji webowej (`web/` + `functions/`):** ekran startowy **Dziś / Co nowego** (feed zmian z ostatnich 7 dni + badge `NOWE`), zakładka **Kalendarz** (Google Calendar + zadania `@due` + dziennik), **Baza wiedzy** z własnymi kategoriami/tematami (`+ Nowa kategoria / temat`), sortowaniem po `updated_at` i zadaniami w kontekście, oraz `Ctrl+K`.
+1. **Priorytet 1 — Cotygodniowy mailing z podsumowaniem (szablon z liskiem) oraz architektura `[[pomysly/agent-ai-dla-developera]]`:**
+   - W aktywnej checkliście [[projekty/foxie-notes/zadania/etap-3-ux-i-stabilnosc|etap-3-ux-i-stabilnosc.md]] wdrożono pełny redesign UX aplikacji webowej (`Dziś / Co nowego`, `Kalendarz`, `Baza wiedzy` z własnymi kategoriami i zadaniami w kontekście, `Ctrl+K` + `GET /api/calendar/upcoming` + `POST /api/wiki/create`).
+   - Pozostałe otwarte zadania do realizacji:
      - **Cotygodniowy mailing z podsumowaniem w Foxie Notes** (niedziela po południu, responsywny szablon HTML z motywem liska — do ustalenia kanał wysyłki: Gmail API vs Resend/SMTP).
      - **Architektura `[[pomysly/agent-ai-dla-developera]]`** z podziałem na zadania autonomiczne oraz wymagające akceptacji (HITL).
 

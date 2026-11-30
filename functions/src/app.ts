@@ -24,9 +24,17 @@ import {
 import {
   organizeInboxFile,
   organizePendingInboxFiles,
+  prependWikiLogMarkdown,
+  sanitizeTargetPath,
+  updateWikiIndexMarkdown,
   type ClassifyInboxNoteFn,
+  type IndexSectionName,
 } from "./services/inboxOrganizer.js";
-import { buildCaptureMarkdown, buildInboxPath } from "./services/markdown.js";
+import {
+  buildCaptureMarkdown,
+  buildInboxPath,
+  slugifyPolish,
+} from "./services/markdown.js";
 import {
   runPlanningAgent,
   type EnrichActionableContextFn,
@@ -71,10 +79,14 @@ import {
   type GitHubPushPayload,
 } from "./services/wikiSync.js";
 import type {
+  CalendarEventDto,
+  CalendarUpcomingResponse,
   CaptureCategory,
   CaptureRequest,
   CaptureResponse,
   CaptureSource,
+  CreateWikiPageRequest,
+  CreateWikiPageResponse,
   OrganizeInboxResult,
   TaskReconcilerRunResult,
   ToggleTaskResponse,
@@ -97,6 +109,26 @@ const VALID_CAPTURE_CATEGORIES = new Set<CaptureCategory>([
   "zasoby",
   "dziennik",
 ]);
+
+const CATEGORY_TO_INDEX_SECTION: Record<CaptureCategory, IndexSectionName> = {
+  obszary: "Obszary",
+  pomysly: "Pomysły",
+  projekty: "Projekty",
+  zasoby: "Zasoby",
+  dziennik: "Dziennik",
+};
+
+function joinVaultPrefix(vaultPrefix: string | undefined, relativePath: string): string {
+  const cleanPrefix = (vaultPrefix ?? "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const cleanRel = relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
+  return cleanPrefix ? `${cleanPrefix}/${cleanRel}` : cleanRel;
+}
+
+function clampIntQuery(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof raw === "string" ? Number.parseInt(raw, 10) : Number.NaN;
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
 
 const MAX_TEXT_LENGTH = 50_000;
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
@@ -398,6 +430,273 @@ export function createApp(deps: AppDeps = {}): express.Express {
       const message = err instanceof Error ? err.message : "Failed to load wiki page";
       console.error("[/api/wiki/page] Error:", message);
       res.status(500).json({ error: message });
+    }
+  });
+
+  app.get("/api/calendar/upcoming", requireAuth, async (req, res) => {
+    const now = getNow();
+    const pastDays = clampIntQuery(req.query.pastDays, 14, 0, 90);
+    const futureDays = clampIntQuery(req.query.futureDays, 60, 1, 180);
+
+    const parseIsoParam = (val: unknown): string | null => {
+      if (typeof val !== "string" || !val.trim()) return null;
+      const d = new Date(val.trim());
+      return Number.isNaN(d.getTime()) ? null : d.toISOString();
+    };
+
+    const timeMin =
+      parseIsoParam(req.query.timeMin) ??
+      new Date(now.getTime() - pastDays * 24 * 60 * 60 * 1000).toISOString();
+    const timeMax =
+      parseIsoParam(req.query.timeMax) ??
+      new Date(now.getTime() + futureDays * 24 * 60 * 60 * 1000).toISOString();
+
+    const gClient = deps.googleClient ?? createGoogleWorkspaceClient();
+    if (!gClient.isConfigured() || !gClient.listCalendarEvents) {
+      const payload: CalendarUpcomingResponse = {
+        ok: true,
+        configured: false,
+        events: [],
+        timeMin,
+        timeMax,
+      };
+      res.json(payload);
+      return;
+    }
+
+    try {
+      const rawEvents = await gClient.listCalendarEvents({ timeMin, timeMax });
+      const events: CalendarEventDto[] = rawEvents.map((ev) => ({
+        id: ev.id,
+        summary: ev.summary,
+        ...(ev.description ? { description: ev.description } : {}),
+        ...(ev.location ? { location: ev.location } : {}),
+        start: ev.start,
+        ...(ev.end ? { end: ev.end } : {}),
+        ...(ev.htmlLink ? { htmlLink: ev.htmlLink } : {}),
+        allDay: /^\d{4}-\d{2}-\d{2}$/.test(ev.start),
+      }));
+
+      const payload: CalendarUpcomingResponse = {
+        ok: true,
+        configured: true,
+        events,
+        timeMin,
+        timeMax,
+      };
+      res.json(payload);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to load Google Calendar";
+      console.error("[/api/calendar/upcoming] Error:", message);
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post("/api/wiki/create", requireAuth, async (req, res) => {
+    const body = (req.body ?? {}) as Partial<CreateWikiPageRequest>;
+    const cleanTitle = typeof body.title === "string" ? body.title.trim() : "";
+    if (!cleanTitle || cleanTitle.length > 120) {
+      res.status(400).json({ error: "Provide 'title' (1..120 characters)" });
+      return;
+    }
+
+    const rawCategory =
+      typeof body.category === "string" && body.category.trim()
+        ? body.category.trim().toLowerCase()
+        : "obszary";
+    if (!VALID_CAPTURE_CATEGORIES.has(rawCategory as CaptureCategory)) {
+      res.status(400).json({
+        error:
+          "Invalid 'category' (expected obszary | pomysly | projekty | zasoby | dziennik)",
+      });
+      return;
+    }
+    const category = rawCategory as CaptureCategory;
+
+    const rawFolder = typeof body.folder === "string" ? body.folder.trim() : "";
+    const sluggedFolder = rawFolder ? slugifyPolish(rawFolder) : "";
+    const cleanFolder =
+      sluggedFolder &&
+      (sluggedFolder !== "notatka" || rawFolder.toLowerCase() === "notatka")
+        ? sluggedFolder
+        : "";
+
+    const nowDate = getNow();
+    const nowIso = nowDate.toISOString().replace(/\.\d{3}Z$/, "Z");
+    const dateStr = nowIso.slice(0, 10);
+
+    let rawTargetPath: string;
+    if (category === "dziennik" && /^\d{4}-\d{2}-\d{2}$/.test(cleanTitle)) {
+      rawTargetPath = `wiki/dziennik/${cleanTitle}.md`;
+    } else if (cleanFolder) {
+      rawTargetPath = `wiki/${category}/${cleanFolder}/${slugifyPolish(cleanTitle)}.md`;
+    } else {
+      rawTargetPath = `wiki/${category}/${slugifyPolish(cleanTitle)}.md`;
+    }
+
+    const targetRelativePath = sanitizeTargetPath({
+      rawTargetPath,
+      noteDate: dateStr,
+      title: cleanTitle,
+    });
+
+    if (
+      targetRelativePath === "wiki/index.md" ||
+      targetRelativePath === "wiki/log.md" ||
+      (targetRelativePath === "wiki/projekty/foxie-notes/notatki.md" &&
+        rawTargetPath !== "wiki/projekty/foxie-notes/notatki.md")
+    ) {
+      res.status(400).json({ error: "Target path is protected" });
+      return;
+    }
+
+    const vaultPrefix = process.env.GITHUB_VAULT_PREFIX;
+    const repoPath = joinVaultPrefix(vaultPrefix, targetRelativePath);
+    const indexRepoPath = joinVaultPrefix(vaultPrefix, "wiki/index.md");
+    const logRepoPath = joinVaultPrefix(vaultPrefix, "wiki/log.md");
+    const slug = normalizeSlug(targetRelativePath.replace(/^wiki\//i, ""));
+
+    const rawSummary = typeof body.summary === "string" ? body.summary.trim() : "";
+    const summary =
+      rawSummary.slice(0, 180) ||
+      (category === "dziennik"
+        ? `Zapiski i notatki z dnia ${cleanTitle}.`
+        : `Strona tematyczna: ${cleanTitle}.`);
+    const rawBody = typeof body.body === "string" ? body.body.trim() : "";
+
+    const rawTags = Array.isArray(body.tags)
+      ? body.tags.filter((t): t is string => typeof t === "string")
+      : [];
+    const tags: string[] = [];
+    const seenTags = new Set<string>();
+    for (const candidate of [...rawTags, ...(cleanFolder ? [cleanFolder] : [])]) {
+      const cleaned = slugifyPolish(candidate.replace(/^#+/, "").trim());
+      if (
+        cleaned &&
+        cleaned !== "inbox" &&
+        (cleaned !== "notatka" || candidate.toLowerCase().includes("notatka")) &&
+        !seenTags.has(cleaned)
+      ) {
+        seenTags.add(cleaned);
+        tags.push(cleaned);
+      }
+    }
+
+    const pageTitle =
+      category === "dziennik" && /^\d{4}-\d{2}-\d{2}$/.test(cleanTitle)
+        ? `Dziennik ${cleanTitle}`
+        : cleanTitle;
+
+    const mdLines = [
+      "---",
+      `title: ${JSON.stringify(pageTitle)}`,
+      `slug: ${slug}`,
+      `updated_at: ${nowIso}`,
+      `tags: [${tags.join(", ")}]`,
+      `summary: ${JSON.stringify(summary)}`,
+      "---",
+      "",
+      `# ${pageTitle}`,
+      "",
+      summary,
+      "",
+    ];
+    if (rawBody) {
+      mdLines.push(rawBody, "");
+    }
+    const pageMarkdown = mdLines.join("\n");
+
+    try {
+      const client = deps.vaultClient ?? createGitHubVaultClient();
+      const [existingPage, existingIndexMd, existingLogMd] = await Promise.all([
+        client.fetchFile(repoPath),
+        client.fetchFile(indexRepoPath),
+        client.fetchFile(logRepoPath),
+      ]);
+
+      if (existingPage !== null) {
+        res.status(409).json({
+          error: `Strona "${slug}" już istnieje w Wiki.`,
+          slug,
+        });
+        return;
+      }
+
+      const { markdown: nextIndexMd, changed: indexChanged } = updateWikiIndexMarkdown({
+        existingIndexMarkdown: existingIndexMd,
+        slug,
+        title: pageTitle,
+        description: summary,
+        section: CATEGORY_TO_INDEX_SECTION[category],
+        updatedAtIso: nowIso,
+      });
+
+      const nextLogMd = prependWikiLogMarkdown({
+        existingLogMarkdown: existingLogMd,
+        dateStr,
+        updatedAtIso: nowIso,
+        intent: "knowledge",
+        logEntry: "Utworzono stronę z aplikacji webowej",
+        slug,
+        title: pageTitle,
+        processedPath: "web-ui",
+      });
+
+      const commitRes = await client.commitAtomicChanges({
+        commitMessage: `agent(web): create ${pageTitle}`,
+        changes: [
+          { path: repoPath, content: pageMarkdown },
+          ...(indexChanged ? [{ path: indexRepoPath, content: nextIndexMd }] : []),
+          { path: logRepoPath, content: nextLogMd },
+        ],
+      });
+
+      const pageDoc = buildWikiPageDoc({
+        path: repoPath,
+        relativePath: targetRelativePath,
+        markdown: pageMarkdown,
+        updatedAt: nowIso,
+      });
+      await vaultStore.upsertWikiPage(pageDoc);
+
+      const pageTasks = isTaskSourceExcluded(targetRelativePath)
+        ? []
+        : extractTasksFromMarkdown({
+            markdown: pageMarkdown,
+            sourcePath: repoPath,
+            sourceSlug: pageDoc.slug,
+            updatedAt: nowIso,
+          });
+      await vaultStore.replaceTasksForSource(repoPath, pageTasks);
+
+      const currentIndex = (await vaultStore.getWikiIndex()) ?? {
+        entries: [],
+        updatedAt: nowIso,
+      };
+      const nextEntries = currentIndex.entries.filter((e) => e.slug !== pageDoc.slug);
+      nextEntries.push({
+        slug: pageDoc.slug,
+        title: pageDoc.title,
+        summary,
+        tags: pageDoc.tags,
+        updatedAt: nowIso,
+      });
+      nextEntries.sort((a, b) => a.slug.localeCompare(b.slug));
+      await vaultStore.saveWikiIndex({ entries: nextEntries, updatedAt: nowIso });
+
+      const payload: CreateWikiPageResponse = {
+        ok: true,
+        slug: pageDoc.slug,
+        path: repoPath,
+        title: pageDoc.title,
+        commitSha: commitRes.commitSha,
+      };
+      res.status(201).json(payload);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to create wiki page";
+      console.error("[/api/wiki/create] Error:", message);
+      const status = message.startsWith("Missing ") ? 500 : 502;
+      res.status(status).json({ error: message });
     }
   });
 

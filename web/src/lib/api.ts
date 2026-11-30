@@ -1,6 +1,8 @@
 import type {
+  CalendarUpcomingResponse,
   CaptureCategory,
   CaptureResponse,
+  CreateWikiPageResponse,
   GardenerRunResponse,
   PlanRunResponse,
   ResearchRunResponse,
@@ -144,5 +146,36 @@ export async function triggerTaskReconciler(params?: {
   return apiFetch<TaskReconcilerRunResponse>("/api/agents/reconcile-tasks", {
     method: "POST",
     body: JSON.stringify(params ?? {}),
+  });
+}
+
+export async function fetchUpcomingCalendar(params?: {
+  pastDays?: number;
+  futureDays?: number;
+  timeMin?: string;
+  timeMax?: string;
+}): Promise<CalendarUpcomingResponse> {
+  const qs = new URLSearchParams();
+  if (params?.pastDays !== undefined) qs.set("pastDays", String(params.pastDays));
+  if (params?.futureDays !== undefined) qs.set("futureDays", String(params.futureDays));
+  if (params?.timeMin) qs.set("timeMin", params.timeMin);
+  if (params?.timeMax) qs.set("timeMax", params.timeMax);
+  const query = qs.toString();
+  return apiFetch<CalendarUpcomingResponse>(
+    query ? `/api/calendar/upcoming?${query}` : "/api/calendar/upcoming",
+  );
+}
+
+export async function createWikiPage(params: {
+  title: string;
+  category: CaptureCategory;
+  folder?: string;
+  summary?: string;
+  body?: string;
+  tags?: string[];
+}): Promise<CreateWikiPageResponse> {
+  return apiFetch<CreateWikiPageResponse>("/api/wiki/create", {
+    method: "POST",
+    body: JSON.stringify(params),
   });
 }

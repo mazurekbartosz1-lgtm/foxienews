@@ -43,6 +43,43 @@ export interface WikiIndexEntry {
   title: string;
   summary: string;
   tags: string[];
+  updatedAt?: string;
+}
+
+export interface CalendarEventDto {
+  id: string;
+  summary: string;
+  description?: string;
+  location?: string;
+  start: string;
+  end?: string;
+  htmlLink?: string;
+  allDay: boolean;
+}
+
+export interface CalendarUpcomingResponse {
+  ok: true;
+  configured: boolean;
+  events: CalendarEventDto[];
+  timeMin: string;
+  timeMax: string;
+}
+
+export interface CreateWikiPageRequest {
+  title: string;
+  category?: CaptureCategory;
+  folder?: string;
+  summary?: string;
+  body?: string;
+  tags?: string[];
+}
+
+export interface CreateWikiPageResponse {
+  ok: true;
+  slug: string;
+  path: string;
+  title: string;
+  commitSha: string;
 }
 
 export interface WikiIndexDoc {

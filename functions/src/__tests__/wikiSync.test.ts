@@ -6,13 +6,14 @@ import test from "node:test";
 import { createApp } from "../app.js";
 import { createInMemoryVaultStore } from "../services/firestoreStore.js";
 import type { GitHubVaultClient } from "../services/github.js";
+import type { GoogleWorkspaceClient } from "../services/googleWorkspace.js";
 import {
   extractTasksFromMarkdown,
   markdownToPlainText,
   parseFrontmatter,
   toggleTaskInMarkdown,
 } from "../services/wikiParser.js";
-import { verifyGitHubWebhookSignature } from "../services/wikiSync.js";
+import { syncGitHubPush, verifyGitHubWebhookSignature } from "../services/wikiSync.js";
 
 function signPayload(body: string, secret: string): string {
   const hex = crypto.createHmac("sha256", secret).update(body, "utf8").digest("hex");
@@ -574,6 +575,255 @@ test("syncGitHubPush excludes research.md tasks and POST /api/tasks/toggle updat
     const tasksAfterToggle = store.getAllTasks();
     assert.equal(tasksAfterToggle.length, 1);
     assert.equal(tasksAfterToggle[0].completed, true);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+  }
+});
+
+test("syncGitHubPush populates updatedAt on wiki_meta/index entries", async () => {
+  const store = createInMemoryVaultStore();
+  const files = new Map<string, string>([
+    [
+      "wiki/obszary/dom/zakupy.md",
+      [
+        "---",
+        "title: Zakupy domowe",
+        "slug: obszary/dom/zakupy",
+        "updated_at: 2026-11-30T08:06:00Z",
+        "tags: [dom]",
+        'summary: "Lista zakupów"',
+        "---",
+        "",
+        "# Zakupy domowe",
+      ].join("\n"),
+    ],
+  ]);
+
+  await syncGitHubPush({
+    payload: {
+      ref: "refs/heads/main",
+      commits: [{ added: ["wiki/obszary/dom/zakupy.md"] }],
+    },
+    vaultPrefix: "",
+    store,
+    fetchFile: async (path) => files.get(path) ?? null,
+    now: () => new Date("2026-11-30T10:00:00Z"),
+  });
+
+  const indexDoc = await store.getWikiIndex();
+  assert.ok(indexDoc);
+  assert.equal(indexDoc.entries.length, 1);
+  assert.equal(indexDoc.entries[0].slug, "obszary/dom/zakupy");
+  assert.equal(indexDoc.entries[0].updatedAt, "2026-11-30T08:06:00Z");
+});
+
+test("GET /api/calendar/upcoming handles unconfigured and configured Google Calendar", async () => {
+  process.env.DEVICE_API_KEY = "test-device-key";
+
+  const makeGoogleClient = (configured: boolean): GoogleWorkspaceClient => ({
+    isConfigured: () => configured,
+    listTaskLists: async () => [],
+    ensureTaskList: async () => ({ id: "@default", title: "Default", created: false }),
+    createTask: async () => ({ id: "t1", title: "t1" }),
+    createCalendarEvent: async () => ({ id: "e1", summary: "e1" }),
+    listCalendarEvents: async () => [
+      {
+        id: "ev-allday",
+        summary: "Urlop",
+        start: "2026-12-01",
+        end: "2026-12-02",
+      },
+      {
+        id: "ev-timed",
+        summary: "Wizyta w Toyocie",
+        location: "al. Grunwaldzka 260, Gdańsk",
+        start: "2026-12-02T12:00:00+01:00",
+        end: "2026-12-02T13:00:00+01:00",
+      },
+    ],
+  });
+
+  // 1. Unconfigured
+  {
+    const app = createApp({
+      googleClient: makeGoogleClient(false),
+      vaultStore: createInMemoryVaultStore(),
+      now: () => new Date("2026-11-30T12:00:00Z"),
+    });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as AddressInfo;
+    try {
+      const res = await fetch(`http://127.0.0.1:${addr.port}/api/calendar/upcoming`, {
+        headers: { "X-API-Key": "test-device-key" },
+      });
+      assert.equal(res.status, 200);
+      const json = (await res.json()) as {
+        ok: boolean;
+        configured: boolean;
+        events: unknown[];
+      };
+      assert.equal(json.ok, true);
+      assert.equal(json.configured, false);
+      assert.equal(json.events.length, 0);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+    }
+  }
+
+  // 2. Configured
+  {
+    const app = createApp({
+      googleClient: makeGoogleClient(true),
+      vaultStore: createInMemoryVaultStore(),
+      now: () => new Date("2026-11-30T12:00:00Z"),
+    });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as AddressInfo;
+    try {
+      const res = await fetch(`http://127.0.0.1:${addr.port}/api/calendar/upcoming`, {
+        headers: { "X-API-Key": "test-device-key" },
+      });
+      assert.equal(res.status, 200);
+      const json = (await res.json()) as {
+        ok: boolean;
+        configured: boolean;
+        events: Array<{ id: string; allDay: boolean; location?: string }>;
+      };
+      assert.equal(json.ok, true);
+      assert.equal(json.configured, true);
+      assert.equal(json.events.length, 2);
+      assert.equal(json.events[0].allDay, true);
+      assert.equal(json.events[1].allDay, false);
+      assert.equal(json.events[1].location, "al. Grunwaldzka 260, Gdańsk");
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+    }
+  }
+});
+
+test("POST /api/wiki/create validates auth/payload, commits new page + index + log, updates store, and rejects duplicates", async () => {
+  process.env.DEVICE_API_KEY = "test-device-key";
+  process.env.GITHUB_VAULT_PREFIX = "";
+
+  const files = new Map<string, string>([
+    ["wiki/index.md", "# Spis treści\n\n## System\n- [[log|Dziennik zmian]]\n"],
+    ["wiki/log.md", "# Dziennik zmian\n"],
+  ]);
+  const store = createInMemoryVaultStore();
+
+  const vaultClient: GitHubVaultClient = {
+    async listTree() {
+      return [];
+    },
+    async fetchFile(path: string) {
+      return files.get(path) ?? null;
+    },
+    async commitAtomicChanges({ changes }) {
+      for (const ch of changes) {
+        if (ch.content === null) files.delete(ch.path);
+        else files.set(ch.path, ch.content);
+      }
+      return { commitSha: "create-sha-1", treeSha: "t1", branch: "main" };
+    },
+    async createBranch() {
+      return "b";
+    },
+    async findOpenPullRequest() {
+      return null;
+    },
+    async createPullRequest() {
+      return { number: 1, url: "u", branch: "b" };
+    },
+  };
+
+  const app = createApp({
+    vaultClient,
+    vaultStore: store,
+    now: () => new Date("2026-11-30T17:30:00Z"),
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Unauthenticated -> 401
+    const unauth = await fetch(`${baseUrl}/api/wiki/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Bieszczady" }),
+    });
+    assert.equal(unauth.status, 401);
+
+    // 2. Missing title -> 400
+    const badTitle = await fetch(`${baseUrl}/api/wiki/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-API-Key": "test-device-key" },
+      body: JSON.stringify({ title: "   " }),
+    });
+    assert.equal(badTitle.status, 400);
+
+    // 3. Invalid category -> 400
+    const badCat = await fetch(`${baseUrl}/api/wiki/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-API-Key": "test-device-key" },
+      body: JSON.stringify({ title: "Bieszczady", category: "wrong" }),
+    });
+    assert.equal(badCat.status, 400);
+
+    // 4. Valid create -> 201
+    const createdRes = await fetch(`${baseUrl}/api/wiki/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-API-Key": "test-device-key" },
+      body: JSON.stringify({
+        title: "Bieszczady",
+        category: "obszary",
+        folder: "offroad",
+        summary: "Trasy szutrowe i punkty noclegowe w Bieszczadach.",
+        tags: ["podroze"],
+        body: "- [ ] Sprawdzić regulamin przejazdu",
+      }),
+    });
+    assert.equal(createdRes.status, 201);
+    const createdJson = (await createdRes.json()) as {
+      ok: boolean;
+      slug: string;
+      path: string;
+      commitSha: string;
+    };
+    assert.equal(createdJson.ok, true);
+    assert.equal(createdJson.slug, "obszary/offroad/bieszczady");
+    assert.equal(createdJson.path, "wiki/obszary/offroad/bieszczady.md");
+    assert.equal(createdJson.commitSha, "create-sha-1");
+
+    assert.ok(files.has("wiki/obszary/offroad/bieszczady.md"));
+    assert.match(files.get("wiki/index.md") ?? "", /\[\[obszary\/offroad\/bieszczady\|Bieszczady\]\]/);
+    assert.match(files.get("wiki/log.md") ?? "", /Utworzono stronę z aplikacji webowej/);
+
+    const cachedPage = await store.getWikiPage("obszary/offroad/bieszczady");
+    assert.ok(cachedPage);
+    assert.equal(cachedPage.title, "Bieszczady");
+    assert.equal(store.getAllTasks().length, 1);
+
+    // 5. Duplicate -> 409
+    const dupRes = await fetch(`${baseUrl}/api/wiki/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-API-Key": "test-device-key" },
+      body: JSON.stringify({
+        title: "Bieszczady",
+        category: "obszary",
+        folder: "offroad",
+      }),
+    });
+    assert.equal(dupRes.status, 409);
   } finally {
     await new Promise<void>((resolve, reject) =>
       server.close((err) => (err ? reject(err) : resolve())),

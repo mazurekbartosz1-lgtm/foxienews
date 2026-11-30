@@ -1,13 +1,16 @@
 ---
 title: Dziennik zmian
 slug: log
-updated_at: 2026-11-30T17:16:00Z
+updated_at: 2026-11-30T17:32:00Z
 tags: [log]
 ---
 
 # Dziennik zmian (LLM Wiki & Rozwój Projektu)
 
 ## 2026-11-30
+- **Redesign UX aplikacji webowej (`Dziś`, `Kalendarz`, własne kategorie, Tasks-in-Context, `Ctrl+K`) + nowe endpointy (`functions/` + `web/`):**
+  - W [`app.ts`](../../../functions/src/app.ts), [`wikiSync.ts`](../../../functions/src/services/wikiSync.ts) i [`types/api.ts`](../../../functions/src/types/api.ts) dodano `GET /api/calendar/upcoming` (Google Calendar z flagą `allDay`), `POST /api/wiki/create` (tworzenie nowych kategorii/tematów/dniówek w GitHub + Firestore wraz z `wiki/index.md` i `wiki/log.md`) oraz pole `updatedAt` w `wiki_meta/index` (`46/46` testów pass w [`wikiSync.test.ts`](../../../functions/src/__tests__/wikiSync.test.ts)).
+  - Przebudowano [`web/`](../../../web/src/App.tsx) wokół współdzielonego [`useVaultData.ts`](../../../web/src/lib/useVaultData.ts): dodano nowy ekran startowy [`TodayView.tsx`](../../../web/src/components/TodayView.tsx) (**Dziś / Co nowego** z badge `NOWE`), [`CalendarView.tsx`](../../../web/src/components/CalendarView.tsx) (**Kalendarz** łączący Google Calendar, `@due` i Dziennik), [`CreateWikiModal.tsx`](../../../web/src/components/CreateWikiModal.tsx), [`CommandPalette.tsx`](../../../web/src/components/CommandPalette.tsx) (`Ctrl+K`), przeprojektowano [`WikiView.tsx`](../../../web/src/components/WikiView.tsx) (domyślne sortowanie `Ostatnie`, przypinane własne kategorie/tematy i **Zadania w tym temacie**) oraz zintegrowano [`TasksView.tsx`](../../../web/src/components/TasksView.tsx) (`npm --prefix web run build` OK `14.15 s`, wdrożono w Firebase).
 - **Obowiązkowe pobieranie obu repozytoriów przy wznowieniu (`AGENTS.md`, `SKILL.md`, `vault-overview.mjs`) i research UX dla `web/`:**
   - Rozszerzono [`vault-overview.mjs`](../../../scripts/vault-overview.mjs) o sekcje **Ostatnie commity w `obsydianandwiki` (8)** i **Ostatnio zaktualizowane strony `wiki/` (top 8)** z uwzględnieniem najnowszych dniówek `wiki/dziennik/*.md` (zweryfikowano na żywo).
   - Zaktualizowano [`AGENTS.md`](../../../AGENTS.md) i [`SKILL.md`](../../../.agents/skills/obsidian-commit-sync/SKILL.md) o twardą regułę pobierania najświeższych zmian z obu repozytoriów (`git fetch` / `--ff-only` dla `foxienews` + `npm run vault:overview` dla `obsydianandwiki`) na początku każdego wznowienia (`kontynuuj zadanie`).

@@ -24,6 +24,14 @@ import type {
 
 interface TasksViewProps {
   onOpenWikiSlug: (slug: string) => void;
+  tasks?: TaskDoc[];
+  loadingTasks?: boolean;
+  tasksError?: string | null;
+  slugToTitle?: Record<string, string>;
+  vaultTags?: string[];
+  togglingIds?: Record<string, boolean>;
+  toggleError?: string | null;
+  onToggleTask?: (task: TaskDoc) => void;
 }
 
 type TaskStatusFilter = "open" | "due" | "done";
@@ -175,11 +183,22 @@ function sortTasks(a: TaskDoc, b: TaskDoc): number {
   return (b.updatedAt || "").localeCompare(a.updatedAt || "");
 }
 
-export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
-  const [tasks, setTasks] = useState<TaskDoc[]>([]);
-  const [loadingTasks, setLoadingTasks] = useState(true);
-  const [tasksError, setTasksError] = useState<string | null>(null);
-  const [slugToTitle, setSlugToTitle] = useState<Record<string, string>>({});
+export const TasksView: React.FC<TasksViewProps> = ({
+  onOpenWikiSlug,
+  tasks: sharedTasks,
+  loadingTasks: sharedLoadingTasks,
+  tasksError: sharedTasksError,
+  slugToTitle: sharedSlugToTitle,
+  vaultTags: sharedVaultTags,
+  togglingIds: sharedTogglingIds,
+  toggleError: sharedToggleError,
+  onToggleTask: sharedOnToggleTask,
+}) => {
+  const usesSharedData = sharedTasks !== undefined;
+  const [localTasks, setLocalTasks] = useState<TaskDoc[]>([]);
+  const [localLoadingTasks, setLocalLoadingTasks] = useState(true);
+  const [localTasksError, setLocalTasksError] = useState<string | null>(null);
+  const [localSlugToTitle, setLocalSlugToTitle] = useState<Record<string, string>>({});
 
   // Filters & collapsed groups
   const [statusFilter, setStatusFilter] = useState<TaskStatusFilter>("open");
@@ -188,10 +207,10 @@ export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
   const [search, setSearch] = useState("");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
-  // Interactive toggle state
-  const [togglingIds, setTogglingIds] = useState<Record<string, boolean>>({});
+  // Interactive toggle state (used when standalone)
+  const [localTogglingIds, setLocalTogglingIds] = useState<Record<string, boolean>>({});
   const [optimisticCompleted, setOptimisticCompleted] = useState<Record<string, boolean>>({});
-  const [toggleError, setToggleError] = useState<string | null>(null);
+  const [localToggleError, setLocalToggleError] = useState<string | null>(null);
 
   // Collapsible Quick Capture
   const [captureOpen, setCaptureOpen] = useState(false);
@@ -200,14 +219,23 @@ export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<CaptureCategory | "">("");
   const [customTags, setCustomTags] = useState<string[]>(() => loadSavedCustomTags());
-  const [vaultTags, setVaultTags] = useState<string[]>([]);
+  const [localVaultTags, setLocalVaultTags] = useState<string[]>([]);
   const [addingTag, setAddingTag] = useState(false);
   const [newTagValue, setNewTagValue] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [captureSuccess, setCaptureSuccess] = useState<CaptureResponse | null>(null);
 
+  const tasks = sharedTasks ?? localTasks;
+  const loadingTasks = sharedLoadingTasks ?? localLoadingTasks;
+  const tasksError = sharedTasksError !== undefined ? sharedTasksError : localTasksError;
+  const slugToTitle = sharedSlugToTitle ?? localSlugToTitle;
+  const vaultTags = sharedVaultTags ?? localVaultTags;
+  const togglingIds = sharedTogglingIds ?? localTogglingIds;
+  const toggleError = sharedToggleError !== undefined ? sharedToggleError : localToggleError;
+
   useEffect(() => {
+    if (usesSharedData) return;
     const unsub = onSnapshot(
       collection(db, "tasks"),
       (snap) => {
@@ -215,9 +243,9 @@ export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
           id: d.id,
           ...(d.data() as Omit<TaskDoc, "id">),
         }));
-        setTasks(loaded);
-        setLoadingTasks(false);
-        setTasksError(null);
+        setLocalTasks(loaded);
+        setLocalLoadingTasks(false);
+        setLocalTasksError(null);
         // Clear stale optimistic overrides that now match Firestore
         setOptimisticCompleted((prev) => {
           const next = { ...prev };
@@ -232,14 +260,15 @@ export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
         });
       },
       (err) => {
-        setTasksError(err.message || "Nie udało się pobrać zadań z Firestore.");
-        setLoadingTasks(false);
+        setLocalTasksError(err.message || "Nie udało się pobrać zadań z Firestore.");
+        setLocalLoadingTasks(false);
       },
     );
     return unsub;
-  }, []);
+  }, [usesSharedData]);
 
   useEffect(() => {
+    if (usesSharedData) return;
     const unsub = onSnapshot(doc(db, "wiki_meta", "index"), (snap) => {
       if (!snap.exists()) return;
       const data = snap.data() as WikiIndexDoc;
@@ -254,15 +283,15 @@ export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
           }
         }
       }
-      setSlugToTitle(map);
-      setVaultTags(
+      setLocalSlugToTitle(map);
+      setLocalVaultTags(
         Array.from(tagFreq.entries())
           .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "pl"))
           .map(([tag]) => tag),
       );
     });
     return unsub;
-  }, []);
+  }, [usesSharedData]);
 
   const todayIso = new Date().toISOString().slice(0, 10);
 
@@ -391,11 +420,15 @@ export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
   };
 
   const handleToggleTask = async (task: TaskDoc) => {
-    if (togglingIds[task.id]) return;
+    if (sharedOnToggleTask) {
+      sharedOnToggleTask(task);
+      return;
+    }
+    if (localTogglingIds[task.id]) return;
     const nextCompleted = !task.completed;
 
-    setToggleError(null);
-    setTogglingIds((prev) => ({ ...prev, [task.id]: true }));
+    setLocalToggleError(null);
+    setLocalTogglingIds((prev) => ({ ...prev, [task.id]: true }));
     setOptimisticCompleted((prev) => ({ ...prev, [task.id]: nextCompleted }));
 
     try {
@@ -410,13 +443,13 @@ export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
         delete next[task.id];
         return next;
       });
-      setToggleError(
+      setLocalToggleError(
         err instanceof Error
           ? `Nie udało się zapisać zmiany zadania: ${err.message}`
           : "Nie udało się zaktualizować zadania.",
       );
     } finally {
-      setTogglingIds((prev) => {
+      setLocalTogglingIds((prev) => {
         const next = { ...prev };
         delete next[task.id];
         return next;
@@ -849,13 +882,15 @@ export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
       {toggleError && (
         <div className="flex items-center justify-between gap-2 rounded-xl border border-[#E6B8AF] bg-[#FDF2F0] px-4 py-2.5 text-xs text-[#8B2E24]">
           <span>{toggleError}</span>
-          <button
-            type="button"
-            onClick={() => setToggleError(null)}
-            className="rounded p-0.5 hover:bg-[#E6B8AF]/30"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
+          {!usesSharedData && (
+            <button
+              type="button"
+              onClick={() => setLocalToggleError(null)}
+              className="rounded p-0.5 hover:bg-[#E6B8AF]/30"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       )}
 
