@@ -462,6 +462,13 @@ export const AgentsActivityView: React.FC<AgentsActivityViewProps> = ({
                   </p>
                 )}
 
+                {(job.intent === "discard" || job.discardReason) && (
+                  <p className="mt-2 rounded-lg border border-[#E4DFD4] bg-[#F7F5F0] px-3 py-1.5 text-xs text-[#6B655C]">
+                    Odrzucono (puste/śmieciowe nagranie):{" "}
+                    {job.discardReason || "brak treści"}
+                  </p>
+                )}
+
                 <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">
                   {targetSlug && (
                     <button

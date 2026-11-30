@@ -1,4 +1,5 @@
 import type {
+  CaptureCategory,
   CaptureResponse,
   GardenerRunResponse,
   PlanRunResponse,
@@ -56,6 +57,7 @@ export async function captureWebNote(params: {
   text: string;
   title?: string;
   tags?: string[];
+  category?: CaptureCategory;
 }): Promise<CaptureResponse> {
   return apiFetch<CaptureResponse>("/api/capture", {
     method: "POST",
@@ -64,6 +66,7 @@ export async function captureWebNote(params: {
       text: params.text,
       ...(params.title?.trim() ? { title: params.title.trim() } : {}),
       ...(params.tags && params.tags.length > 0 ? { tags: params.tags } : {}),
+      ...(params.category ? { category: params.category } : {}),
     }),
   });
 }

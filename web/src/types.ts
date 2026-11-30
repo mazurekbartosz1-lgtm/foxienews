@@ -33,6 +33,13 @@ export interface TaskDoc {
   updatedAt: string;
 }
 
+export type CaptureCategory =
+  | "obszary"
+  | "pomysly"
+  | "projekty"
+  | "zasoby"
+  | "dziennik";
+
 export type NoteIntent =
   | "knowledge"
   | "project"
@@ -40,7 +47,8 @@ export type NoteIntent =
   | "todo"
   | "research-idea"
   | "journal"
-  | "vault-command";
+  | "vault-command"
+  | "discard";
 
 export interface InboxJobDoc {
   id: string;
@@ -60,6 +68,7 @@ export interface InboxJobDoc {
   planningStatus?: "synced" | "skipped" | "error";
   vaultCommandSummary?: string;
   vaultCommandFiles?: string[];
+  discardReason?: string;
   error?: string;
   createdAt: string;
   updatedAt: string;
@@ -71,6 +80,8 @@ export interface CaptureResponse {
   commitSha: string;
   title: string;
   summary: string;
+  discarded?: boolean;
+  discardReason?: string;
 }
 
 export interface ResearchRunResponse {

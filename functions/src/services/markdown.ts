@@ -1,4 +1,4 @@
-import type { CaptureSource } from "../types/api.js";
+import type { CaptureCategory, CaptureSource } from "../types/api.js";
 
 const POLISH_CHAR_MAP: Record<string, string> = {
   ą: "a",
@@ -91,6 +91,7 @@ export function buildCaptureMarkdown(params: {
   body: string;
   tags: readonly string[];
   tasks: readonly string[];
+  category?: CaptureCategory;
 }): string {
   const createdIso = params.createdAt.toISOString().replace(/\.\d{3}Z$/, "Z");
   const normalizedTags = normalizeTags(params.tags);
@@ -103,6 +104,7 @@ export function buildCaptureMarkdown(params: {
     `created_at: ${createdIso}`,
     `source: ${params.source}`,
     `type: ${params.type}`,
+    ...(params.category ? [`category: ${params.category}`] : []),
     `tags: [${normalizedTags.join(", ")}]`,
     `summary: ${escapeYamlString(cleanSummary)}`,
     "---",

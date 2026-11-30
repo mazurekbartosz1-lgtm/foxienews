@@ -71,6 +71,7 @@ import {
   type GitHubPushPayload,
 } from "./services/wikiSync.js";
 import type {
+  CaptureCategory,
   CaptureRequest,
   CaptureResponse,
   CaptureSource,
@@ -87,6 +88,14 @@ const VALID_SOURCES = new Set<CaptureSource>([
   "waveshare-154",
   "reterminal-e1001",
   "web",
+]);
+
+const VALID_CAPTURE_CATEGORIES = new Set<CaptureCategory>([
+  "obszary",
+  "pomysly",
+  "projekty",
+  "zasoby",
+  "dziennik",
 ]);
 
 const MAX_TEXT_LENGTH = 50_000;
@@ -232,10 +241,42 @@ export function createApp(deps: AppDeps = {}): express.Express {
       ? body.tags.filter((t): t is string => typeof t === "string")
       : [];
 
+    const rawCategory =
+      typeof body.category === "string" ? body.category.trim().toLowerCase() : "";
+    if (
+      body.category !== undefined &&
+      rawCategory !== "" &&
+      !VALID_CAPTURE_CATEGORIES.has(rawCategory as CaptureCategory)
+    ) {
+      res.status(400).json({
+        error:
+          "Invalid 'category' (expected obszary | pomysly | projekty | zasoby | dziennik)",
+      });
+      return;
+    }
+    const validCategory: CaptureCategory | undefined = rawCategory
+      ? (rawCategory as CaptureCategory)
+      : undefined;
+
     try {
       const processed = hasAudio
         ? await processAudio(cleanAudio, body.mimeType ?? "audio/wav")
         : processTextCapture(body.text!, body.title, userTags);
+
+      if (processed.isEmpty) {
+        const discardReason =
+          processed.discardReason || "Puste nagranie lub brak zrozumiałej treści";
+        res.status(200).json({
+          ok: true,
+          discarded: true,
+          discardReason,
+          path: "",
+          commitSha: "",
+          title: "Pominięto puste nagranie",
+          summary: discardReason,
+        } satisfies CaptureResponse);
+        return;
+      }
 
       const finalTitle = body.title?.trim() || processed.title;
       const mergedTags = [...processed.tags, ...userTags];
@@ -258,6 +299,7 @@ export function createApp(deps: AppDeps = {}): express.Express {
         body: processed.body,
         tags: mergedTags,
         tasks: processed.tasks,
+        ...(validCategory ? { category: validCategory } : {}),
       });
 
       const committed = await commitToVault({

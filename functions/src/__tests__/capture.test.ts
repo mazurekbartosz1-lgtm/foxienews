@@ -4,6 +4,10 @@ import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { createApp } from "../app.js";
 import {
+  analyzeWavSilence,
+  isMeaninglessCaptureText,
+} from "../services/gemini.js";
+import {
   callGeminiWithFallback,
   resolveGeminiModelChain,
 } from "../services/geminiRetry.js";
@@ -256,5 +260,142 @@ test("resolveGeminiModelChain and callGeminiWithFallback fail over on 503/timeou
     else process.env.GEMINI_MODEL = prevPrimary;
     if (prevFallbacks === undefined) delete process.env.GEMINI_FALLBACK_MODELS;
     else process.env.GEMINI_FALLBACK_MODELS = prevFallbacks;
+  }
+});
+
+function buildTestPcm16WavBase64(sampleCount: number, amplitude: number): string {
+  const dataSize = sampleCount * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(16000, 24);
+  buf.writeUInt32LE(32000, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < sampleCount; i++) {
+    const val = Math.round(amplitude * Math.sin((2 * Math.PI * 440 * i) / 16000));
+    buf.writeInt16LE(val, 44 + i * 2);
+  }
+  return buf.toString("base64");
+}
+
+test("analyzeWavSilence and isMeaninglessCaptureText detect silent WAV and noise transcripts", () => {
+  const silentWav = buildTestPcm16WavBase64(3200, 0);
+  const silentRes = analyzeWavSilence(silentWav);
+  assert.equal(silentRes.analyzed, true);
+  assert.equal(silentRes.isSilent, true);
+
+  const speechWav = buildTestPcm16WavBase64(3200, 800);
+  const speechRes = analyzeWavSilence(speechWav);
+  assert.equal(speechRes.analyzed, true);
+  assert.equal(speechRes.isSilent, false);
+
+  const nonPcmRes = analyzeWavSilence(Buffer.from("RIFFtestWAVpayload").toString("base64"));
+  assert.equal(nonPcmRes.analyzed, false);
+  assert.equal(nonPcmRes.isSilent, false);
+
+  assert.equal(isMeaninglessCaptureText({ body: "[cisza]" }).isEmpty, true);
+  assert.equal(isMeaninglessCaptureText({ body: "(szum)" }).isEmpty, true);
+  assert.equal(isMeaninglessCaptureText({ body: "Nagranie jest puste" }).isEmpty, true);
+  assert.equal(isMeaninglessCaptureText({ body: "..." }).isEmpty, true);
+  assert.equal(
+    isMeaninglessCaptureText({ body: "Kupić kawę bezkofeinową jutro rano" }).isEmpty,
+    false,
+  );
+});
+
+test("POST /api/capture discards empty audio with 200 and persists category + custom tags for web notes", async () => {
+  process.env.DEVICE_API_KEY = "test-device-key";
+  process.env.GITHUB_VAULT_PREFIX = "";
+
+  const committed: Array<{ path: string; content: string; commitMessage: string }> = [];
+  const app = createApp({
+    now: () => new Date("2026-11-30T16:00:00Z"),
+    processAudio: async () => ({
+      title: "",
+      summary: "",
+      body: "",
+      tags: [],
+      tasks: [],
+      isEmpty: true,
+      discardReason: "cisza w nagraniu",
+    }),
+    commitToVault: async (params) => {
+      committed.push(params);
+      return { path: params.path, commitSha: "sha-123" };
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Empty audio -> 200 ok=true, discarded=true, zero vault commits
+    const emptyAudioRes = await fetch(`${baseUrl}/api/capture`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-API-Key": "test-device-key",
+      },
+      body: JSON.stringify({
+        source: "waveshare-154",
+        mimeType: "audio/wav",
+        audioBase64: buildTestPcm16WavBase64(3200, 500),
+      }),
+    });
+    assert.equal(emptyAudioRes.status, 200);
+    const emptyJson = (await emptyAudioRes.json()) as Record<string, unknown>;
+    assert.equal(emptyJson.ok, true);
+    assert.equal(emptyJson.discarded, true);
+    assert.equal(emptyJson.discardReason, "cisza w nagraniu");
+    assert.equal(committed.length, 0);
+
+    // 2. Web capture with category="pomysly" & custom tag "offroad"
+    const webRes = await fetch(`${baseUrl}/api/capture`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-API-Key": "test-device-key",
+      },
+      body: JSON.stringify({
+        source: "web",
+        title: "Trasa na weekend",
+        text: "Sprawdzić szutrowe trasy w Borach Tucholskich",
+        tags: ["offroad"],
+        category: "pomysly",
+      }),
+    });
+    assert.equal(webRes.status, 201);
+    assert.equal(committed.length, 1);
+    assert.match(committed[0].content, /^category: pomysly$/m);
+    assert.match(committed[0].content, /^tags: \[inbox, offroad\]$/m);
+
+    // 3. Invalid category -> 400
+    const badCatRes = await fetch(`${baseUrl}/api/capture`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-API-Key": "test-device-key",
+      },
+      body: JSON.stringify({
+        source: "web",
+        text: "Coś",
+        category: "nieznana",
+      }),
+    });
+    assert.equal(badCatRes.status, 400);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
   }
 });

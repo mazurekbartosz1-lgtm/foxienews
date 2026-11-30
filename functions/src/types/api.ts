@@ -1,5 +1,12 @@
 export type CaptureSource = "waveshare-154" | "reterminal-e1001" | "web";
 
+export type CaptureCategory =
+  | "obszary"
+  | "pomysly"
+  | "projekty"
+  | "zasoby"
+  | "dziennik";
+
 export interface CaptureRequest {
   source: CaptureSource;
   text?: string;
@@ -7,6 +14,7 @@ export interface CaptureRequest {
   mimeType?: "audio/wav";
   title?: string;
   tags?: string[];
+  category?: CaptureCategory;
 }
 
 export interface CaptureResponse {
@@ -15,6 +23,8 @@ export interface CaptureResponse {
   commitSha: string;
   title: string;
   summary: string;
+  discarded?: boolean;
+  discardReason?: string;
 }
 
 export interface WikiPageDoc {
@@ -59,7 +69,8 @@ export type NoteIntent =
   | "todo"
   | "research-idea"
   | "journal"
-  | "vault-command";
+  | "vault-command"
+  | "discard";
 
 export type InboxJobStatus = "processing" | "done" | "error";
 
@@ -81,6 +92,7 @@ export interface InboxJobDoc {
   planningStatus?: "synced" | "skipped" | "error";
   vaultCommandSummary?: string;
   vaultCommandFiles?: string[];
+  discardReason?: string;
   attempts?: number;
   error?: string;
   createdAt: string;

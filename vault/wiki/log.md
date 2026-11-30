@@ -1,11 +1,17 @@
 ---
 title: Dziennik zmian
 slug: log
-updated_at: 2026-11-27T14:42:00Z
+updated_at: 2026-11-30T16:50:00Z
 tags: [log]
 ---
 
 # Dziennik zmian (LLM Wiki & Rozwój Projektu)
+
+## 2026-11-30
+- **Quick Wins — odrzucanie pustych nagrań (`functions/`) oraz przycisk `+ Nowy tag` i wybór kategorii PARA w `web/`:**
+  - Dodano dwuetapowe odrzucanie pustych/śmieciowych nagrań z Voicenotes: w [`gemini.ts`](../../../functions/src/services/gemini.ts) (`analyzeWavSilence`, `isMeaninglessCaptureText`, flaga `isEmpty` w prompcie audio) i [`app.ts`](../../../functions/src/app.ts) (`POST /api/capture` zwraca `HTTP 200` z `discarded: true` bez zapisu w `raw/inbox/`, co bezpiecznie opróżnia kolejkę SD na płytce) oraz w [`inboxOrganizer.ts`](../../../functions/src/services/inboxOrganizer.ts) (`detectEmptyInboxNote`, intent `discard` usuwający puste pliki z `raw/inbox/` bez śladu w `wiki/` i `wiki/log.md`).
+  - Rozbudowano Quick Capture w [`TasksView.tsx`](../../../web/src/components/TasksView.tsx), [`api.ts`](../../../web/src/lib/api.ts), [`markdown.ts`](../../../functions/src/services/markdown.ts) i [`inboxOrganizer.ts`](../../../functions/src/services/inboxOrganizer.ts) o przycisk **`+ Nowy tag`** (z trwałym zapisem w `localStorage` i podpowiedziami tagów z vaulta), wybór opcjonalnej kategorii PARA (`obszary`/`pomysly`/`projekty`/`zasoby`/`dziennik`) oraz podgląd odrzuconych zadań `discard` w [`AgentsActivityView.tsx`](../../../web/src/components/AgentsActivityView.tsx).
+  - Testy [`capture.test.ts`](../../../functions/src/__tests__/capture.test.ts) + [`inboxOrganizer.test.ts`](../../../functions/src/__tests__/inboxOrganizer.test.ts): `43/43` pass; build `npm --prefix web run build` OK (`6.41 s`); wdrożono wszystkie 5 funkcji Firebase (`api`, `inboxSweeper`, `taskReconciler`, `weeklyGardener`, `weeklyReview`).
 
 ## 2026-11-27
 - **Pełne czyszczenie Wiki + Google Tasks + Google Calendar, ścisły podział Kalendarz vs Todo oraz blokada deep-sleep na USB (`functions/` + `firmware/`):**

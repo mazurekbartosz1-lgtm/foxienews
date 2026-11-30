@@ -11,6 +11,7 @@ import type {
 } from "../services/github.js";
 import {
   buildProcessedPath,
+  detectEmptyInboxNote,
   mergeIntoExistingWikiPage,
   organizeInboxFile,
   prependWikiLogMarkdown,
@@ -713,4 +714,153 @@ test("organizeInboxFile caps retries at maxAttempts=3 (poison-pill protection) u
   assert.equal(classifyCalls, 4);
   assert.equal(files.has(inboxPath), false);
   assert.equal((await store.getInboxJob(inboxPath))?.attempts, 1);
+});
+
+test("detectEmptyInboxNote and organizeInboxFile discard empty/noise voice notes without touching wiki or log", async () => {
+  const emptyVoiceMd = [
+    "---",
+    "created_at: 2026-11-30T10:00:00Z",
+    "source: waveshare-154",
+    "type: voice-note",
+    "tags: [inbox]",
+    'summary: "Notatka głosowa"',
+    "---",
+    "",
+    "# Notatka głosowa",
+    "",
+    "[cisza]",
+    "",
+  ].join("\n");
+
+  const realNoteMd = [
+    "---",
+    "created_at: 2026-11-30T10:05:00Z",
+    "source: web",
+    "type: text-note",
+    "category: pomysly",
+    "tags: [inbox, offroad]",
+    'summary: "Wyprawa szutrowa"',
+    "---",
+    "",
+    "# Wyprawa szutrowa",
+    "",
+    "Sprawdzić nocleg i ślad GPX na majówkę.",
+    "",
+  ].join("\n");
+
+  assert.equal(detectEmptyInboxNote(emptyVoiceMd).isEmpty, true);
+  assert.equal(detectEmptyInboxNote(realNoteMd).isEmpty, false);
+
+  const detInbox = "raw/inbox/2026-11-30T10-00-00Z-waveshare-154-notatka-glosowa.md";
+  const llmInbox = "raw/inbox/2026-11-30T10-02-00Z-waveshare-154-szum-kieszeni.md";
+  const realInbox = "raw/inbox/2026-11-30T10-05-00Z-web-wyprawa-szutrowa.md";
+
+  const llmNoiseMd = [
+    "---",
+    "created_at: 2026-11-30T10:02:00Z",
+    "source: waveshare-154",
+    "type: voice-note",
+    "tags: [inbox]",
+    'summary: "Szelest"',
+    "---",
+    "",
+    "# Szelest",
+    "",
+    "e yyy hmm szelest kieszeni nic więcej",
+    "",
+  ].join("\n");
+
+  const { client, files, commits } = createInMemoryGitHubVaultClient({
+    "SCHEMA.md": "# Schema",
+    "wiki/index.md": "# Indeks\n\n## Pomysły\n",
+    "wiki/log.md": "# Dziennik zmian\n",
+    [detInbox]: emptyVoiceMd,
+    [llmInbox]: llmNoiseMd,
+    [realInbox]: realNoteMd,
+  });
+  const store = createInMemoryVaultStore();
+
+  let classifyCalls = 0;
+
+  // 1. Deterministic empty note -> discarded before LLM call
+  const detRes = await organizeInboxFile({
+    inboxRepoPath: detInbox,
+    vaultClient: client,
+    store,
+    enablePlanningAgent: false,
+    now: () => new Date("2026-11-30T10:01:00Z"),
+    classifyNote: async () => {
+      classifyCalls++;
+      throw new Error("Should not call classifyNote for deterministic empty note");
+    },
+  });
+  assert.equal(detRes.status, "skipped");
+  assert.equal(detRes.intent, "discard");
+  assert.equal(detRes.reason, "empty_or_noise_note");
+  assert.equal(classifyCalls, 0);
+  assert.equal(files.has(detInbox), false);
+  assert.equal(files.get("wiki/log.md"), "# Dziennik zmian\n");
+  assert.equal((await store.getInboxJob(detInbox))?.intent, "discard");
+  assert.equal((await store.getInboxJob(detInbox))?.status, "done");
+
+  // 2. LLM-classified noise note -> discarded cleanly
+  const llmRes = await organizeInboxFile({
+    inboxRepoPath: llmInbox,
+    vaultClient: client,
+    store,
+    enablePlanningAgent: false,
+    now: () => new Date("2026-11-30T10:03:00Z"),
+    classifyNote: async () => {
+      classifyCalls++;
+      return {
+        intent: "discard",
+        targetPath: "wiki/dziennik/2026-11-30.md",
+        title: "Szum",
+        summary: "Szum",
+        tags: [],
+        relatedLinks: [],
+        contentMarkdown: "",
+        tasks: [],
+        indexSection: "Dziennik",
+        indexDescription: "",
+        logEntry: "",
+        isEmptyOrNoise: true,
+        discardReason: "przypadkowe nagranie z kieszeni",
+      };
+    },
+  });
+  assert.equal(llmRes.status, "skipped");
+  assert.equal(llmRes.intent, "discard");
+  assert.equal(classifyCalls, 1);
+  assert.equal(files.has(llmInbox), false);
+  assert.equal(files.get("wiki/log.md"), "# Dziennik zmian\n");
+  assert.equal((await store.getInboxJob(llmInbox))?.discardReason, "przypadkowe nagranie z kieszeni");
+
+  // 3. Real web note with custom tag "offroad" -> preserved even if classifier omits it
+  const realRes = await organizeInboxFile({
+    inboxRepoPath: realInbox,
+    vaultClient: client,
+    store,
+    enablePlanningAgent: false,
+    enableResearchAgent: false,
+    now: () => new Date("2026-11-30T10:06:00Z"),
+    classifyNote: async () => ({
+      intent: "research-idea",
+      targetPath: "wiki/pomysly/wyprawa-szutrowa.md",
+      title: "Wyprawa szutrowa",
+      summary: "Plan wyprawy szutrowej.",
+      tags: ["podroze"],
+      relatedLinks: [],
+      sectionHeading: "Bory Tucholskie",
+      contentMarkdown: "Sprawdzić nocleg i ślad GPX na majówkę.",
+      tasks: [],
+      indexSection: "Pomysły",
+      indexDescription: "Plan wyprawy szutrowej.",
+      logEntry: "Dodano pomysł wyprawy szutrowej",
+    }),
+  });
+  assert.equal(realRes.status, "processed");
+  const savedPage = files.get("wiki/pomysly/wyprawa-szutrowa.md") ?? "";
+  assert.match(savedPage, /tags: \[podroze, offroad\]/);
+  assert.equal(commits.length, 3);
 });

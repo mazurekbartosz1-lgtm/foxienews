@@ -15,7 +15,12 @@ import {
 } from "lucide-react";
 import { captureWebNote, toggleTaskStatus } from "../lib/api";
 import { db } from "../lib/firebase";
-import type { CaptureResponse, TaskDoc, WikiIndexDoc } from "../types";
+import type {
+  CaptureCategory,
+  CaptureResponse,
+  TaskDoc,
+  WikiIndexDoc,
+} from "../types";
 
 interface TasksViewProps {
   onOpenWikiSlug: (slug: string) => void;
@@ -35,6 +40,79 @@ interface TaskGroup {
 }
 
 const QUICK_TAGS = ["todo", "zakupy", "pomysl", "research", "dom"];
+const CUSTOM_TAGS_STORAGE_KEY = "foxie_custom_tags_v1";
+const SYSTEM_TAGS = new Set(["inbox", "log", "index", "status", "handoff", "workflow"]);
+
+const CAPTURE_CATEGORY_OPTIONS: Array<{ value: CaptureCategory | ""; label: string }> = [
+  { value: "", label: "Auto (AI)" },
+  { value: "obszary", label: "Obszar" },
+  { value: "pomysly", label: "Pomysł" },
+  { value: "projekty", label: "Projekt" },
+  { value: "zasoby", label: "Zasób" },
+  { value: "dziennik", label: "Dziennik" },
+];
+
+const POLISH_TAG_CHARS: Record<string, string> = {
+  ą: "a",
+  ć: "c",
+  ę: "e",
+  ł: "l",
+  ń: "n",
+  ó: "o",
+  ś: "s",
+  ź: "z",
+  ż: "z",
+  Ą: "a",
+  Ć: "c",
+  Ę: "e",
+  Ł: "l",
+  Ń: "n",
+  Ó: "o",
+  Ś: "s",
+  Ź: "z",
+  Ż: "z",
+};
+
+function normalizeWebTag(raw: string): string {
+  const transliterated = raw
+    .trim()
+    .replace(/^#+/, "")
+    .split("")
+    .map((ch) => POLISH_TAG_CHARS[ch] ?? ch)
+    .join("");
+  return transliterated
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32)
+    .replace(/-+$/g, "");
+}
+
+function loadSavedCustomTags(): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_TAGS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (typeof item !== "string") continue;
+      const clean = normalizeWebTag(item);
+      if (clean && !SYSTEM_TAGS.has(clean) && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
 
 const CATEGORY_LABELS: Record<Exclude<TaskCategory, "all">, string> = {
   obszary: "Obszary",
@@ -120,6 +198,11 @@ export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
   const [noteTitle, setNoteTitle] = useState("");
   const [noteText, setNoteText] = useState("");
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [selectedCategory, setSelectedCategory] = useState<CaptureCategory | "">("");
+  const [customTags, setCustomTags] = useState<string[]>(() => loadSavedCustomTags());
+  const [vaultTags, setVaultTags] = useState<string[]>([]);
+  const [addingTag, setAddingTag] = useState(false);
+  const [newTagValue, setNewTagValue] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [captureSuccess, setCaptureSuccess] = useState<CaptureResponse | null>(null);
@@ -161,10 +244,22 @@ export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
       if (!snap.exists()) return;
       const data = snap.data() as WikiIndexDoc;
       const map: Record<string, string> = {};
+      const tagFreq = new Map<string, number>();
       for (const entry of data.entries ?? []) {
         map[entry.slug] = entry.title;
+        for (const rawTag of entry.tags ?? []) {
+          const clean = normalizeWebTag(rawTag);
+          if (clean && !SYSTEM_TAGS.has(clean)) {
+            tagFreq.set(clean, (tagFreq.get(clean) ?? 0) + 1);
+          }
+        }
       }
       setSlugToTitle(map);
+      setVaultTags(
+        Array.from(tagFreq.entries())
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "pl"))
+          .map(([tag]) => tag),
+      );
     });
     return unsub;
   }, []);
@@ -329,10 +424,64 @@ export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
     }
   };
 
+  const captureTagOptions = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (tag: string) => {
+      const clean = normalizeWebTag(tag);
+      if (clean && !SYSTEM_TAGS.has(clean) && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    };
+    for (const t of QUICK_TAGS) add(t);
+    for (const t of customTags) add(t);
+    for (const t of vaultTags) {
+      if (out.length >= 12) break;
+      add(t);
+    }
+    for (const t of selectedTags) add(t);
+    return out;
+  }, [customTags, vaultTags, selectedTags]);
+
   const toggleCaptureTag = (tag: string) => {
     setSelectedTags((prev) =>
       prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag],
     );
+  };
+
+  const handleAddCustomTag = () => {
+    const tokens = newTagValue
+      .split(/[\s,]+/)
+      .map(normalizeWebTag)
+      .filter((t) => Boolean(t) && !SYSTEM_TAGS.has(t));
+    if (tokens.length === 0) return;
+
+    setCustomTags((prev) => {
+      const next = [...prev];
+      for (const t of tokens) {
+        if (!next.includes(t) && !QUICK_TAGS.includes(t)) {
+          next.push(t);
+        }
+      }
+      try {
+        window.localStorage.setItem(CUSTOM_TAGS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+
+    setSelectedTags((prev) => {
+      const next = [...prev];
+      for (const t of tokens) {
+        if (!next.includes(t)) next.push(t);
+      }
+      return next;
+    });
+
+    setNewTagValue("");
+    setAddingTag(false);
   };
 
   const handleCaptureSubmit = async (e: React.FormEvent) => {
@@ -347,11 +496,15 @@ export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
         text: noteText.trim(),
         title: noteTitle.trim() || undefined,
         tags: selectedTags,
+        category: selectedCategory || undefined,
       });
       setCaptureSuccess(res);
       setNoteText("");
       setNoteTitle("");
       setSelectedTags([]);
+      setSelectedCategory("");
+      setAddingTag(false);
+      setNewTagValue("");
       setCaptureOpen(false);
     } catch (err) {
       setCaptureError(
@@ -423,39 +576,116 @@ export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
                 autoFocus
               />
 
-              <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-2.5">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {QUICK_TAGS.map((tag) => {
-                    const active = selectedTags.includes(tag);
+                  <span className="font-mono-meta mr-1 text-[11px] uppercase tracking-wider text-[#8E887E]">
+                    Kategoria:
+                  </span>
+                  {CAPTURE_CATEGORY_OPTIONS.map((opt) => {
+                    const active = selectedCategory === opt.value;
                     return (
                       <button
-                        key={tag}
+                        key={opt.value || "auto"}
                         type="button"
-                        onClick={() => toggleCaptureTag(tag)}
-                        className={`font-mono-meta rounded-lg border px-2.5 py-1 text-xs transition ${
+                        onClick={() => setSelectedCategory(opt.value)}
+                        className={`rounded-lg border px-2.5 py-1 text-xs transition ${
                           active
-                            ? "border-[#C66A3D] bg-[#FAF0E6] text-[#9A4720]"
+                            ? "border-[#1C1A18] bg-[#1C1A18] text-[#FAF9F5]"
                             : "border-[#E4DFD4] bg-[#F7F5F0] text-[#6B655C] hover:border-[#C9C1B2]"
                         }`}
                       >
-                        #{tag}
+                        {opt.label}
                       </button>
                     );
                   })}
                 </div>
 
-                <button
-                  type="submit"
-                  disabled={submitting || !noteText.trim()}
-                  className="inline-flex items-center gap-2 rounded-xl bg-[#1C1A18] px-4 py-2 text-sm font-medium text-[#FAF9F5] transition hover:bg-[#33302B] disabled:opacity-50"
-                >
-                  {submitting ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Plus className="h-4 w-4" />
-                  )}
-                  {submitting ? "Wysyłanie..." : "Zapisz do inboxu"}
-                </button>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {captureTagOptions.map((tag) => {
+                      const active = selectedTags.includes(tag);
+                      return (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() => toggleCaptureTag(tag)}
+                          className={`font-mono-meta rounded-lg border px-2.5 py-1 text-xs transition ${
+                            active
+                              ? "border-[#C66A3D] bg-[#FAF0E6] text-[#9A4720]"
+                              : "border-[#E4DFD4] bg-[#F7F5F0] text-[#6B655C] hover:border-[#C9C1B2]"
+                          }`}
+                        >
+                          #{tag}
+                        </button>
+                      );
+                    })}
+
+                    {!addingTag ? (
+                      <button
+                        type="button"
+                        onClick={() => setAddingTag(true)}
+                        className="font-mono-meta inline-flex items-center gap-1 rounded-lg border border-dashed border-[#C9C1B2] bg-white px-2.5 py-1 text-xs text-[#6B655C] transition hover:border-[#9A4720] hover:text-[#9A4720]"
+                      >
+                        <Plus className="h-3 w-3" />
+                        Nowy tag
+                      </button>
+                    ) : (
+                      <div className="inline-flex items-center gap-1 rounded-lg border border-[#C66A3D] bg-white px-2 py-0.5">
+                        <input
+                          type="text"
+                          value={newTagValue}
+                          onChange={(e) => setNewTagValue(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleAddCustomTag();
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              setAddingTag(false);
+                              setNewTagValue("");
+                            }
+                          }}
+                          placeholder="np. offroad"
+                          aria-label="Nazwa nowego tagu"
+                          autoFocus
+                          className="font-mono-meta w-28 bg-transparent py-0.5 text-xs text-[#1C1A18] placeholder-[#A8A29A] outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleAddCustomTag}
+                          disabled={!normalizeWebTag(newTagValue)}
+                          className="rounded bg-[#1C1A18] px-2 py-0.5 text-[11px] font-medium text-[#FAF9F5] disabled:opacity-40"
+                        >
+                          Dodaj
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddingTag(false);
+                            setNewTagValue("");
+                          }}
+                          aria-label="Anuluj dodawanie tagu"
+                          className="rounded p-0.5 text-[#7A756D] hover:text-[#1C1A18]"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={submitting || !noteText.trim()}
+                    className="inline-flex items-center gap-2 rounded-xl bg-[#1C1A18] px-4 py-2 text-sm font-medium text-[#FAF9F5] transition hover:bg-[#33302B] disabled:opacity-50"
+                  >
+                    {submitting ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Plus className="h-4 w-4" />
+                    )}
+                    {submitting ? "Wysyłanie..." : "Zapisz do inboxu"}
+                  </button>
+                </div>
               </div>
             </form>
 
@@ -468,15 +698,30 @@ export const TasksView: React.FC<TasksViewProps> = ({ onOpenWikiSlug }) => {
         )}
 
         {captureSuccess && (
-          <div className="flex items-center justify-between gap-2 border-t border-[#ECE7DD] bg-[#F1F7F3] px-4 py-2.5 text-xs text-[#244B3C] sm:px-5">
+          <div
+            className={`flex items-center justify-between gap-2 border-t px-4 py-2.5 text-xs sm:px-5 ${
+              captureSuccess.discarded
+                ? "border-[#E4DFD4] bg-[#F7F5F0] text-[#5C574F]"
+                : "border-[#ECE7DD] bg-[#F1F7F3] text-[#244B3C]"
+            }`}
+          >
             <span>
-              <span className="font-medium">Zapisano:</span> {captureSuccess.title}.
-              Agenci porządkują notatkę w tle.
+              {captureSuccess.discarded ? (
+                <>
+                  <span className="font-medium">Pominięto puste nagranie:</span>{" "}
+                  {captureSuccess.discardReason || captureSuccess.summary}
+                </>
+              ) : (
+                <>
+                  <span className="font-medium">Zapisano:</span> {captureSuccess.title}.
+                  Agenci porządkują notatkę w tle.
+                </>
+              )}
             </span>
             <button
               type="button"
               onClick={() => setCaptureSuccess(null)}
-              className="rounded p-0.5 text-[#244B3C]/70 hover:text-[#244B3C]"
+              className="rounded p-0.5 opacity-70 hover:opacity-100"
               aria-label="Zamknij"
             >
               <X className="h-3.5 w-3.5" />

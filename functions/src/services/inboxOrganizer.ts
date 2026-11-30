@@ -1,5 +1,6 @@
 import path from "node:path";
 import { GoogleGenAI } from "@google/genai";
+import { isMeaninglessCaptureText } from "./gemini.js";
 import { callGeminiWithFallback } from "./geminiRetry.js";
 import type {
   NoteIntent,
@@ -88,6 +89,8 @@ export interface OrganizerDecision {
   indexDescription: string;
   logEntry: string;
   isTestNote?: boolean;
+  isEmptyOrNoise?: boolean;
+  discardReason?: string;
 }
 
 export type ClassifyInboxNoteFn = (params: {
@@ -119,6 +122,7 @@ const VALID_INTENTS = new Set<NoteIntent>([
   "research-idea",
   "journal",
   "vault-command",
+  "discard",
 ]);
 
 const VALID_INDEX_SECTIONS = new Set<IndexSectionName>([
@@ -301,6 +305,68 @@ export function sanitizeTargetPath(params: {
   return rebuilt;
 }
 
+const GENERIC_VOICE_TITLES = new Set([
+  "notatka-glosowa",
+  "notatka",
+  "bez-tytulu",
+  "puste-nagranie",
+  "cisza",
+  "empty",
+  "voice-note",
+]);
+
+export function detectEmptyInboxNote(rawMarkdown: string): {
+  isEmpty: boolean;
+  reason?: string;
+} {
+  const { frontmatter, body } = parseFrontmatter(rawMarkdown);
+  const taskMatches = Array.from(body.matchAll(/^\s*[-*]\s*\[[ xX]\]\s+(.+)$/gm));
+  const nonEmptyTasks = taskMatches.map((m) => m[1].trim()).filter(Boolean);
+  if (nonEmptyTasks.length > 0) {
+    return { isEmpty: false };
+  }
+
+  let workingBody = body.replace(/\r\n/g, "\n").trim();
+  let extractedH1 = "";
+  const h1Match = workingBody.match(/^\s*#\s+([^\n]+)(?:\n+|$)/);
+  if (h1Match) {
+    extractedH1 = h1Match[1].trim();
+    workingBody = workingBody.slice(h1Match[0].length).trim();
+  }
+
+  // Strip an empty "## Zadania" section header
+  workingBody = workingBody.replace(/^\s*##\s+Zadania\s*$/gim, "").trim();
+
+  const effectiveTitle = extractedH1 || frontmatter.title || "";
+  const normalizedTitleSlug = slugifyPolish(effectiveTitle);
+  const titleIsGeneric =
+    !effectiveTitle || GENERIC_VOICE_TITLES.has(normalizedTitleSlug);
+
+  if (!workingBody && !titleIsGeneric) {
+    // Title itself holds meaningful content (e.g. a quick titled note)
+    const titleCheck = isMeaninglessCaptureText({ body: effectiveTitle });
+    return titleCheck.isEmpty
+      ? { isEmpty: true, reason: titleCheck.reason }
+      : { isEmpty: false };
+  }
+
+  const bodyCheck = isMeaninglessCaptureText({
+    title: effectiveTitle,
+    summary: frontmatter.summary,
+    body: workingBody,
+    tasks: nonEmptyTasks,
+  });
+
+  if (bodyCheck.isEmpty && (titleIsGeneric || !workingBody)) {
+    return {
+      isEmpty: true,
+      reason: bodyCheck.reason ?? "pusta lub beztreściowa notatka w inboxie",
+    };
+  }
+
+  return { isEmpty: false };
+}
+
 function inferIndexSectionFromPath(targetPath: string): IndexSectionName {
   if (targetPath.startsWith("wiki/projekty/")) return "Projekty";
   if (targetPath.startsWith("wiki/obszary/")) return "Obszary";
@@ -393,8 +459,10 @@ REGUŁY DECYZJI:
    - \`wiki/pomysly/<temat>.md\` (nowe pomysły i koncepcje do analizy -> intent \`research-idea\`)
    - \`wiki/zasoby/<temat>.md\` (wiedza ogólna, notatki referencyjne)
    - \`wiki/dziennik/${params.noteDate}.md\` (obserwacje dnia, samopoczucie, krótkie zapiski dnia ORAZ nagrania testowe)
+   - Jeśli frontmatter YAML surowej notatki zawiera jawne pole \`category:\` (\`obszary\`, \`pomysly\`, \`projekty\`, \`zasoby\`, \`dziennik\`), potraktuj je jako wyraźną wskazówkę użytkownika i umieść \`targetPath\` w \`wiki/<category>/...\` (z zachowaniem ochrony chronionych plików); zachowaj także jawne tagi użytkownika z frontmattera (poza \`inbox\`).
 2. Jeśli notatka jest testem dyktafonu, konfiguracji lub spacerowym testem nagrania, ustaw \`isTestNote: true\`, \`intent: "journal"\`, \`targetPath: "wiki/dziennik/${params.noteDate}.md"\` i dodaj tag \`test\`.
    Jeśli notatka jest wyraźnym poleceniem zmiany struktury lub porządkowania repozytorium Obsidian / folderów / stron wiki (np. "zrób folder zdrowie i samopoczucie", "uporządkuj notatki o X jako oddzielne wiki", "przenieś wpisy o Y do Z"), ustaw \`intent: "vault-command"\`, \`targetPath: "wiki/dziennik/${params.noteDate}.md"\` (zostanie obsłużone bezpośrednio przez Kuratora Wiki bez dopisywania śmieciowego wpisu do dziennika).
+2b. Jeśli notatka głosowa lub z inboxu jest pusta, zawiera wyłącznie ciszę, szum tła, przypadkowe włączenie dyktafonu, niezrozumiały bełkot lub komunikat transkrypcji o braku mowy/ciszy (np. "[cisza]", "szum", "nagranie jest puste"), ustaw \`intent: "discard"\`, \`isEmptyOrNoise: true\` oraz krótki powód w \`discardReason\` — zostanie usunięta z \`raw/inbox/\` bez tworzenia wpisów w \`wiki/\` i \`wiki/log.md\`.
 3. Nigdy nie wybieraj chronionych plików: \`wiki/index.md\`, \`wiki/log.md\`, \`wiki/projekty/foxie-notes/status.md\`, \`wiki/projekty/foxie-notes/index.md\`, \`wiki/projekty/foxie-notes/sprzet-waveshare-v2.md\` ani żadnego pliku w \`wiki/projekty/foxie-notes/zadania/\`.
 4. **ŚCISŁE ROZDZIELENIE KALENDARZ vs TODO (ALBO-ALBO):**
    - Jeśli notatka dotyczy zaplanowanej wizyty, spotkania lub przypomnienia o konkretnej godzinie (np. "wizyta w środę o 8:30", "przypomnij o 15:00 zadzwonić"), ustaw \`intent: "plan-calendar"\` i **NIE** wpisuj tej samej czynności do \`tasks\` (zostaw \`tasks: []\`, chyba że w notatce jest zupełnie osobne bezterminowe zadanie!).
@@ -408,7 +476,7 @@ REGUŁY DECYZJI:
    Jeśli notatka nie potwierdza wykonania żadnej istniejącej sprawy, zwróć puste tablice \`[]\`.
 7. Zwróć WYŁĄCZNIE poprawny obiekt JSON o polach:
 {
-  "intent": "knowledge" | "project" | "plan-calendar" | "todo" | "research-idea" | "journal" | "vault-command",
+  "intent": "knowledge" | "project" | "plan-calendar" | "todo" | "research-idea" | "journal" | "vault-command" | "discard",
   "targetPath": "wiki/...",
   "title": "Czytelny tytuł strony po polsku",
   "summary": "1-2 krótkie zdania pod e-ink (max 160 znaków)",
@@ -423,7 +491,9 @@ REGUŁY DECYZJI:
   "indexSection": "Projekty" | "Obszary" | "Pomysły" | "Zasoby" | "Dziennik",
   "indexDescription": "1 krótkie zdanie opisu strony do wiki/index.md",
   "logEntry": "1 krótkie zdanie do wiki/log.md co dodano/zaktualizowano",
-  "isTestNote": false
+  "isTestNote": false,
+  "isEmptyOrNoise": false,
+  "discardReason": ""
 }`;
 
   const { result: response } = await callGeminiWithFallback({
@@ -459,6 +529,11 @@ REGUŁY DECYZJI:
     : "knowledge";
 
   const isTestNote = Boolean(parsed.isTestNote);
+  const isEmptyOrNoise = Boolean(parsed.isEmptyOrNoise) || intent === "discard";
+  const discardReason =
+    typeof parsed.discardReason === "string" && parsed.discardReason.trim()
+      ? parsed.discardReason.trim()
+      : undefined;
   const title =
     typeof parsed.title === "string" && parsed.title.trim()
       ? parsed.title.trim()
@@ -563,7 +638,7 @@ REGUŁY DECYZJI:
   }
 
   return {
-    intent: isTestNote ? "journal" : intent,
+    intent: isEmptyOrNoise ? "discard" : isTestNote ? "journal" : intent,
     targetPath,
     title: isTestNote ? `Dziennik ${params.noteDate}` : title,
     summary,
@@ -583,6 +658,8 @@ REGUŁY DECYZJI:
     indexDescription,
     logEntry,
     isTestNote,
+    ...(isEmptyOrNoise ? { isEmptyOrNoise: true } : {}),
+    ...(discardReason ? { discardReason } : {}),
   };
 }
 
@@ -1034,6 +1111,83 @@ export async function organizeInboxFile(params: {
       };
     }
 
+    const discardEmptyNote = async (rawReason: string): Promise<OrganizeInboxResult> => {
+      const reason = rawReason.trim() || "puste lub beztreściowe nagranie";
+      const maxDiscardAttempts = 4;
+      let discardCommitSha = "";
+      for (let attempt = 0; attempt < maxDiscardAttempts; attempt++) {
+        if (attempt > 0) {
+          const backoffMs = 250 * attempt + Math.floor(Math.random() * 250);
+          await new Promise((resolve) => setTimeout(resolve, backoffMs));
+          const latestInbox = await params.vaultClient.fetchFile(params.inboxRepoPath);
+          if (latestInbox === null) {
+            await params.store.completeInboxJob({
+              id: "",
+              inboxPath: params.inboxRepoPath,
+              status: "done",
+              attempts,
+              intent: "discard",
+              discardReason: reason,
+              createdAt,
+              updatedAt: nowIso,
+              error: "Source file no longer present in raw/inbox/",
+            });
+            return {
+              inboxPath: params.inboxRepoPath,
+              status: "skipped",
+              intent: "discard",
+              reason: "source_file_missing",
+            };
+          }
+        }
+        try {
+          const commitRes = await params.vaultClient.commitAtomicChanges({
+            changes: [{ path: params.inboxRepoPath, content: null }],
+            commitMessage: `agent(organizer): discard empty note (${reason})`,
+            maxRetries: 0,
+          });
+          discardCommitSha = commitRes.commitSha;
+          break;
+        } catch (commitErr) {
+          if (isGitConflictError(commitErr) && attempt + 1 < maxDiscardAttempts) {
+            continue;
+          }
+          throw commitErr;
+        }
+      }
+
+      await params.store.completeInboxJob({
+        id: "",
+        inboxPath: params.inboxRepoPath,
+        status: "done",
+        attempts,
+        intent: "discard",
+        discardReason: reason,
+        ...(discardCommitSha ? { commitSha: discardCommitSha } : {}),
+        createdAt,
+        updatedAt: nowIso,
+      });
+
+      return {
+        inboxPath: params.inboxRepoPath,
+        status: "skipped",
+        intent: "discard",
+        ...(discardCommitSha ? { commitSha: discardCommitSha } : {}),
+        reason: "empty_or_noise_note",
+      };
+    };
+
+    const userFrontmatterTags = parseFrontmatter(rawMarkdown).frontmatter.tags.filter(
+      (t) => t.toLowerCase() !== "inbox",
+    );
+
+    const deterministicEmpty = detectEmptyInboxNote(rawMarkdown);
+    if (deterministicEmpty.isEmpty) {
+      return await discardEmptyNote(
+        deterministicEmpty.reason ?? "pusta lub beztreściowa notatka w inboxie",
+      );
+    }
+
     const schemaRepoPath = joinRepoPath(params.vaultPrefix, "SCHEMA.md");
     const indexRepoPath = joinRepoPath(params.vaultPrefix, "wiki/index.md");
     const logRepoPath = joinRepoPath(params.vaultPrefix, "wiki/log.md");
@@ -1142,6 +1296,14 @@ export async function organizeInboxFile(params: {
 
     const processedRelativePath = buildProcessedPath(inboxRelative, yearMonth);
     const processedRepoPath = joinRepoPath(params.vaultPrefix, processedRelativePath);
+
+    if (decision.intent === "discard" || decision.isEmptyOrNoise) {
+      return await discardEmptyNote(
+        decision.discardReason ?? "puste nagranie lub brak zrozumiałej treści",
+      );
+    }
+
+    const mergedDecisionTags = normalizeTagsList(decision.tags, userFrontmatterTags);
 
     if (decision.intent === "vault-command") {
       const { body: commandBody } = parseFrontmatter(rawMarkdown);
@@ -1295,7 +1457,7 @@ export async function organizeInboxFile(params: {
         ? mergeIntoExistingWikiPage({
             existingMarkdown: existingTargetMd,
             targetPath: targetRelativePath,
-            tags: decision.tags,
+            tags: mergedDecisionTags,
             sectionHeading: decision.sectionHeading,
             contentMarkdown: decision.contentMarkdown,
             tasks: decision.tasks,
@@ -1310,7 +1472,7 @@ export async function organizeInboxFile(params: {
             targetPath: targetRelativePath,
             title: decision.title,
             summary: decision.summary,
-            tags: decision.tags,
+            tags: mergedDecisionTags,
             relatedLinks: decision.relatedLinks,
             sectionHeading: decision.sectionHeading,
             contentMarkdown: decision.contentMarkdown,
