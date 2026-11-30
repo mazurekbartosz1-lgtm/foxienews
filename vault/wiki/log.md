@@ -1,13 +1,17 @@
 ---
 title: Dziennik zmian
 slug: log
-updated_at: 2026-11-30T16:50:00Z
+updated_at: 2026-11-30T17:16:00Z
 tags: [log]
 ---
 
 # Dziennik zmian (LLM Wiki & Rozwój Projektu)
 
 ## 2026-11-30
+- **Obowiązkowe pobieranie obu repozytoriów przy wznowieniu (`AGENTS.md`, `SKILL.md`, `vault-overview.mjs`) i research UX dla `web/`:**
+  - Rozszerzono [`vault-overview.mjs`](../../../scripts/vault-overview.mjs) o sekcje **Ostatnie commity w `obsydianandwiki` (8)** i **Ostatnio zaktualizowane strony `wiki/` (top 8)** z uwzględnieniem najnowszych dniówek `wiki/dziennik/*.md` (zweryfikowano na żywo).
+  - Zaktualizowano [`AGENTS.md`](../../../AGENTS.md) i [`SKILL.md`](../../../.agents/skills/obsidian-commit-sync/SKILL.md) o twardą regułę pobierania najświeższych zmian z obu repozytoriów (`git fetch` / `--ff-only` dla `foxienews` + `npm run vault:overview` dla `obsydianandwiki`) na początku każdego wznowienia (`kontynuuj zadanie`).
+  - Przygotowano propozycję nowej architektury UX dla `web/` (Daily Hub **Dziś / Co nowego**, **Kalendarz** Google + zadania `@due` + Dziennik, **Baza wiedzy** z własnymi kategoriami i zadaniami w kontekście, `Ctrl+K`) i wpisano ją na checklistę [`etap-3-ux-i-stabilnosc.md`](../../../vault/wiki/projekty/foxie-notes/zadania/etap-3-ux-i-stabilnosc.md).
 - **Quick Wins — odrzucanie pustych nagrań (`functions/`) oraz przycisk `+ Nowy tag` i wybór kategorii PARA w `web/`:**
   - Dodano dwuetapowe odrzucanie pustych/śmieciowych nagrań z Voicenotes: w [`gemini.ts`](../../../functions/src/services/gemini.ts) (`analyzeWavSilence`, `isMeaninglessCaptureText`, flaga `isEmpty` w prompcie audio) i [`app.ts`](../../../functions/src/app.ts) (`POST /api/capture` zwraca `HTTP 200` z `discarded: true` bez zapisu w `raw/inbox/`, co bezpiecznie opróżnia kolejkę SD na płytce) oraz w [`inboxOrganizer.ts`](../../../functions/src/services/inboxOrganizer.ts) (`detectEmptyInboxNote`, intent `discard` usuwający puste pliki z `raw/inbox/` bez śladu w `wiki/` i `wiki/log.md`).
   - Rozbudowano Quick Capture w [`TasksView.tsx`](../../../web/src/components/TasksView.tsx), [`api.ts`](../../../web/src/lib/api.ts), [`markdown.ts`](../../../functions/src/services/markdown.ts) i [`inboxOrganizer.ts`](../../../functions/src/services/inboxOrganizer.ts) o przycisk **`+ Nowy tag`** (z trwałym zapisem w `localStorage` i podpowiedziami tagów z vaulta), wybór opcjonalnej kategorii PARA (`obszary`/`pomysly`/`projekty`/`zasoby`/`dziennik`) oraz podgląd odrzuconych zadań `discard` w [`AgentsActivityView.tsx`](../../../web/src/components/AgentsActivityView.tsx).

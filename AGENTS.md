@@ -1,13 +1,18 @@
 # Workspace Rules — Foxie Notes
 
-## 1. Resume Context From Obsidian First
-When starting a new conversation, session, or task on this repository (including prompts like `"kontynuujmy zadanie"`, `"kontynuuj"`, `"jedziemy dalej"`, `"co dalej"`, `"gdzie jesteśmy"`, `"co możemy teraz zrobić"`, `"przegląd"`, `"podsumowanie"`, or `"backlog"`), read these files AND run the live vault overview first before scanning the rest of the codebase or asking the user to repeat context:
-1. `vault/wiki/projekty/foxie-notes/status.md` — current verified state, hardware facts, pitfalls, and exact priority #1 next step.
-2. The #1 active task checklist linked under `Następny krok (Next Action)` / `Pliki startowe do wczytania w nowym oknie` in `status.md` (e.g. `vault/wiki/projekty/foxie-notes/zadania/etap-3-ux-i-stabilnosc.md`).
-3. Top entries in `vault/wiki/log.md`.
-4. Run `npm run vault:overview` (`BypassSandbox: true` if network is sandboxed) to inspect the live remote `obsydianandwiki` repository (`raw/inbox/`, `wiki/projekty/`, `wiki/pomysly/`, `wiki/obszary/`, `wiki/zasoby/`, plus `wiki/index.md` integrity).
+## 1. Sync Latest Repos & Resume Context From Obsidian First
+When starting a new conversation, session, or task on this repository (including prompts like `"kontynuuj zadanie"`, `"kontnuj zadanie"`, `"kontynuujmy zadanie"`, `"kontynuuj"`, `"jedziemy dalej"`, `"co dalej"`, `"gdzie jesteśmy"`, `"co możemy teraz zrobić"`, `"przegląd"`, `"podsumowanie"`, or `"backlog"`), ALWAYS fetch the latest changes from BOTH repositories (`foxienews` code + `obsydianandwiki` vault) FIRST before reading local docs, scanning the codebase, or asking the user to repeat context:
+1. **Pull/check freshest `foxienews` code repo:**
+   - Run `git fetch origin` (`BypassSandbox: true` if network is sandboxed), `git status --short --branch`, and `git log --oneline -n 10`.
+   - If the working tree is clean and `main` is behind `origin/main`, fast-forward with `git pull --ff-only origin main` (`BypassSandbox: true` if network is sandboxed). If local uncommitted changes or divergence exist, do NOT overwrite — inspect `git log HEAD..origin/main --oneline` and report clearly.
+2. **Fetch live `obsydianandwiki` vault overview:**
+   - Run `npm run vault:overview` (`BypassSandbox: true` if network is sandboxed) to inspect the freshest live remote `obsydianandwiki` repository (last 8 commits, top 8 recently updated `wiki/` pages, `raw/inbox/`, `wiki/projekty/`, `wiki/pomysly/`, `wiki/obszary/`, `wiki/zasoby/`, plus `wiki/index.md` integrity).
+3. **Read local handoff & reconcile with freshest changes:**
+   - Read `vault/wiki/projekty/foxie-notes/status.md` — current verified state, hardware facts, pitfalls, and exact priority #1 next step.
+   - Read the #1 active task checklist linked under `Następny krok (Next Action)` / `Pliki startowe do wczytania w nowym oknie` in `status.md` (e.g. `vault/wiki/projekty/foxie-notes/zadania/etap-3-ux-i-stabilnosc.md`).
+   - Read top entries in `vault/wiki/log.md`.
 
-Then immediately resume directly from the first unchecked `- [ ]` item in that active checklist (proposing/confirming only open design choices explicitly marked `- [ ]` at the top of the checklist) or present the structured overview from Section 5 when the user asked for status/planning.
+Then cross-check local handoff files against what changed most recently in `foxienews` and `obsydianandwiki`, and immediately resume directly from the first unchecked `- [ ]` item in that active checklist (proposing/confirming only open design choices explicitly marked `- [ ]` at the top of the checklist) or present the structured overview from Section 5 when the user asked for status/planning.
 
 ## 2. Mandatory Obsidian Sync Before Every Commit
 Before running any `git commit`, you MUST follow `.agents/skills/obsidian-commit-sync/SKILL.md` (Procedure A):

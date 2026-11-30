@@ -1,7 +1,7 @@
 ---
 title: Zadania — Etap 3 (UX urządzenia, Stabilność, Cykliczni Agenci)
 slug: projekty/foxie-notes/zadania/etap-3-ux-i-stabilnosc
-updated_at: 2026-11-30T16:50:00Z
+updated_at: 2026-11-30T17:16:00Z
 tags: [zadania, etap-3, ux, firmware, agenci, foxie-notes]
 ---
 
@@ -40,5 +40,7 @@ Powiązane: [[projekty/foxie-notes/index|Foxie Notes]] · [[projekty/foxie-notes
 - [x] **Cykliczni agenci `onSchedule` (`functions/` + `web/`):** okresowy Kurator „Ogrodnik” (`weeklyGardener`, niedziela 04:00 `Europe/Warsaw` + `POST /api/agents/gardener`) oraz Przegląd Tygodniowy (`weeklyReview`, niedziela 19:00 `Europe/Warsaw` -> `wiki/dziennik/tydzien-YYYY-Www.md` + `POST /api/agents/weekly-review`) wraz z przyciskami ręcznego wywołania w `AgentsActivityView.tsx` (`29/29` testy + wdrożono w Firebase) #agenci #backend #webapp
 - [x] **Odrzucanie pustych nagrań z Voicenotes (`functions/`):** dwuetapowe filtrowanie ciszy PCM16 WAV i beztreściowych transkrypcji w `POST /api/capture` (`gemini.ts` + `app.ts`, zwraca `200 discarded: true` bez commitu) oraz w `inboxOrganizer.ts` (`detectEmptyInboxNote` + intent `discard` usuwający plik z `raw/inbox/` bez wpisów w `wiki/` i `wiki/log.md`); zweryfikowane testami (`43/43`) i wdrożone w Firebase #agenci #backend #stabilnosc
 - [x] **Przycisk dodawania nowego tagu i wybór kategorii w `web/` (`web/` + `functions/`):** dodano przycisk `+ Nowy tag` (z normalizacją polskich znaków i trwałym zapisem w `localStorage`) oraz wybór opcjonalnej kategorii PARA w formularzu Quick Capture (`TasksView.tsx`, `api.ts`), obsługę `category:` w `markdown.ts` + `app.ts` i zachowanie tagów użytkownika w `inboxOrganizer.ts` (`web` build OK, `43/43` testy) #webapp #ux
+- [x] **Świeży sync obu repozytoriów przy wznowieniu (`AGENTS.md`, `SKILL.md`, `vault-overview.mjs`):** dodano obowiązkowy `git fetch` / `git pull --ff-only` dla `foxienews` przed wznowieniem oraz rozszerzono `npm run vault:overview` o ostatnie 8 commitów `obsydianandwiki` i top 8 ostatnio zaktualizowanych stron `wiki/` #workflow #obsidian
+- [ ] **Redesign architektury UX aplikacji webowej (`web/` + `functions/`):** nowy ekran startowy **Dziś / Co nowego** (feed zmian z 7 dni), zakładka **Kalendarz** (Google Calendar + `@due` + Dziennik), **Baza wiedzy** z własnymi kategoriami/tematami (`+ Nowa kategoria / temat`), sortowaniem po `updated_at` i zadaniami w kontekście oraz `Ctrl+K` #webapp #ux #kalendarz
 - [ ] **Cotygodniowy mailing z podsumowaniem w Foxie Notes (`functions/`):** responsywny szablon HTML z liskiem spójny z aplikacją oraz wysyłka w każdą niedzielę po południu (do wyboru kanał: Gmail API lub Resend/SMTP) #backend #newsletter #ux
 - [ ] **Pomysł `[[pomysly/agent-ai-dla-developera]]`:** zaprojektować architekturę agenta deweloperskiego z podziałem na zadania autonomiczne oraz wymagające akceptacji (approval HITL) #pomysl #agenci

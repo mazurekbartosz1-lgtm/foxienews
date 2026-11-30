@@ -35,13 +35,18 @@ Run these steps **before** running `git commit`:
 
 ## Procedure B: Resume in a New Context Window
 
-Triggered automatically at the start of any new conversation or when the user says `"kontynuujmy zadanie"`, `"kontynuuj"`, `"jedziemy dalej"`, `"co dalej"`, `"gdzie jesteśmy"`, `"co możemy teraz zrobić"`, `"przegląd"`, or `"podsumowanie"`:
+Triggered automatically at the start of any new conversation or when the user says `"kontynuuj zadanie"`, `"kontnuj zadanie"`, `"kontynuujmy zadanie"`, `"kontynuuj"`, `"jedziemy dalej"`, `"co dalej"`, `"gdzie jesteśmy"`, `"co możemy teraz zrobić"`, `"przegląd"`, or `"podsumowanie"`:
 
-1. Read `vault/wiki/projekty/foxie-notes/status.md` completely first.
-2. Read the #1 active task checklist linked under **Następny krok (Next Action)** / **Pliki startowe do wczytania w nowym oknie** (e.g. `vault/wiki/projekty/foxie-notes/zadania/etap-3-ux-i-stabilnosc.md`).
-3. Skim the top section of `vault/wiki/log.md` for recent commits and architectural decisions.
-4. Run `npm run vault:overview` (`BypassSandbox: true` if network is sandboxed) to inspect the live remote `obsydianandwiki` repository (`raw/inbox/`, `wiki/projekty/`, `wiki/pomysly/`, `wiki/obszary/`, `wiki/zasoby/`, and index integrity).
-5. Confirm git state with `git status --short` and `git log --oneline -n 5`, then either begin directly from the first unchecked `- [ ]` item in the active checklist or present Procedure D if the user asked for a status/backlog review.
+1. **Refresh the `foxienews` code repository first:**
+   - Run `git fetch origin` (`BypassSandbox: true` if network is sandboxed), `git status --short --branch`, and `git log --oneline -n 10`.
+   - If the working tree is clean and `main` is behind `origin/main`, fast-forward with `git pull --ff-only origin main` (`BypassSandbox: true` if network is sandboxed). If local uncommitted changes or divergence exist, do NOT overwrite — run `git log HEAD..origin/main --oneline` and report clearly.
+2. **Fetch the live `obsydianandwiki` vault overview:**
+   - Run `npm run vault:overview` (`BypassSandbox: true` if network is sandboxed) to inspect the freshest remote `obsydianandwiki` commits, recently updated `wiki/` pages, `raw/inbox/`, `wiki/projekty/`, `wiki/pomysly/`, `wiki/obszary/`, `wiki/zasoby/`, and index integrity.
+3. **Read local handoff files & cross-check:**
+   - Read `vault/wiki/projekty/foxie-notes/status.md` completely.
+   - Read the #1 active task checklist linked under **Następny krok (Next Action)** / **Pliki startowe do wczytania w nowym oknie** (e.g. `vault/wiki/projekty/foxie-notes/zadania/etap-3-ux-i-stabilnosc.md`).
+   - Skim the top section of `vault/wiki/log.md` for recent commits and architectural decisions.
+4. Reconcile the local docs with the freshest changes seen in both `foxienews` and `obsydianandwiki`, then either begin directly from the first unchecked `- [ ]` item in the active checklist or present Procedure D if the user asked for a status/backlog review.
 
 ## Procedure C: Prepare Session Handoff (New Window / Any Machine)
 

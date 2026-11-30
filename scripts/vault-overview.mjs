@@ -81,6 +81,7 @@ function parseMeta(markdown) {
   const titleMatch = body.match(/^\s*#\s+(.+)$/m);
   const title = extractField("title") || (titleMatch ? titleMatch[1].trim() : "");
   const summary = extractField("summary");
+  const updatedAt = extractField("updated_at");
 
   const openTasks = [];
   for (const line of body.split("\n")) {
@@ -90,7 +91,7 @@ function parseMeta(markdown) {
     }
   }
 
-  return { title, summary, openTasks };
+  return { title, summary, updatedAt, openTasks };
 }
 
 function parseIndexSlugs(indexMarkdown) {
@@ -146,10 +147,13 @@ async function main() {
     token,
     `/repos/${owner}/${repo}/git/ref/heads/${encodedBranch}`,
   );
-  const commitData = await githubRequest(
-    token,
-    `/repos/${owner}/${repo}/git/commits/${refData.object.sha}`,
-  );
+  const [commitData, recentCommits] = await Promise.all([
+    githubRequest(token, `/repos/${owner}/${repo}/git/commits/${refData.object.sha}`),
+    githubRequest(
+      token,
+      `/repos/${owner}/${repo}/commits?sha=${encodeURIComponent(branch)}&per_page=8`,
+    ),
+  ]);
   const treeData = await githubRequest(
     token,
     `/repos/${owner}/${repo}/git/trees/${commitData.tree.sha}?recursive=1`,
@@ -184,15 +188,24 @@ async function main() {
       (f.rel.startsWith("wiki/obszary/") || f.rel.startsWith("wiki/zasoby/")) &&
       /\.md$/i.test(f.rel),
   );
+  const journalFiles = files
+    .filter((f) => f.rel.startsWith("wiki/dziennik/") && /\.md$/i.test(f.rel))
+    .sort((a, b) => b.rel.localeCompare(a.rel))
+    .slice(0, 5);
   const indexEntry = files.find((f) => f.rel === "wiki/index.md");
 
-  const toFetch = [
+  const toFetchMap = new Map();
+  for (const f of [
     ...(indexEntry ? [indexEntry] : []),
     ...inboxFiles,
     ...projectFiles,
     ...ideaFiles,
     ...areaAndResourceFiles,
-  ];
+    ...journalFiles,
+  ]) {
+    toFetchMap.set(f.rel, f);
+  }
+  const toFetch = Array.from(toFetchMap.values());
 
   const textByRel = new Map();
   await Promise.all(
@@ -203,6 +216,48 @@ async function main() {
   );
 
   console.log(`=== VAULT OVERVIEW: ${owner}/${repo}@${branch} (${files.length} files) ===\n`);
+
+  // 0a. Recent commits in remote Obsidian repo
+  console.log(`Ostatnie commity w ${repo} (ostatnie 8):`);
+  if (!Array.isArray(recentCommits) || recentCommits.length === 0) {
+    console.log("  (brak)");
+  } else {
+    for (const c of recentCommits) {
+      const rawDate = c.commit?.author?.date || c.commit?.committer?.date || "";
+      const formattedDate = rawDate ? rawDate.slice(0, 16).replace("T", " ") : "????-??-?? ??:??";
+      const shortSha = String(c.sha || "").slice(0, 7);
+      const firstLine = String(c.commit?.message || "").split(/\r?\n/)[0].trim();
+      console.log(`  - ${formattedDate} [${shortSha}] ${firstLine}`);
+    }
+  }
+
+  // 0b. Recently updated wiki pages (top 8)
+  const recentlyUpdated = [];
+  for (const [rel, txt] of textByRel.entries()) {
+    if (!rel.startsWith("wiki/") || rel === "wiki/index.md" || rel === "wiki/log.md") {
+      continue;
+    }
+    const meta = parseMeta(txt);
+    if (!meta.updatedAt) continue;
+    const slug = rel.replace(/^wiki\//i, "").replace(/\.md$/i, "");
+    recentlyUpdated.push({
+      updatedAt: meta.updatedAt,
+      slug,
+      title: meta.title || slug,
+    });
+  }
+  recentlyUpdated.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  console.log("\nOstatnio zaktualizowane strony wiki/ (top 8):");
+  if (recentlyUpdated.length === 0) {
+    console.log("  (brak)");
+  } else {
+    for (const item of recentlyUpdated.slice(0, 8)) {
+      const ts = item.updatedAt.slice(0, 16).replace("T", " ");
+      console.log(`  - ${ts} — ${item.slug} (${item.title})`);
+    }
+  }
+  console.log("");
 
   // 1. raw/inbox/
   if (inboxFiles.length > 0) {

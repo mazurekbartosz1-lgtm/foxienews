@@ -1,7 +1,7 @@
 ---
 title: Status projektu i handoff (Foxie Notes)
 slug: projekty/foxie-notes/status
-updated_at: 2026-11-30T16:50:00Z
+updated_at: 2026-11-30T17:16:00Z
 tags: [status, handoff, foxie-notes, workflow]
 ---
 
@@ -44,7 +44,7 @@ Ten dokument jest głównym punktem wejścia po otwarciu nowego okna kontekstowe
      - Harmonogram `inboxSweeper` (`onSchedule` co 5 min w `europe-west1`) automatycznie przetwarza osierocone pliki z `raw/inbox/` z limitem `maxAttempts = 3`.
      - **Kurator „Ogrodnik” (`gardenerAgent.ts`, `weeklyGardener` niedz. 04:00 `Europe/Warsaw` + `POST /api/agents/gardener`):** audytuje i naprawia `wiki/index.md` (brakujące/martwe wpisy), delikatnie pielęgnuje powiązania `[[wikilinks]]` bezpośrednio na `main` (z ochroną plików systemowych i `foxie-notes/**`) oraz posiada retry/fallback przy `503` Gemini. Zweryfikowano na żywo przez `POST /api/agents/gardener` (`skipLlm: true` -> `200 vault_already_clean`).
      - **Przegląd Tygodniowy (`weeklyReviewAgent.ts`, `weeklyReview` niedz. 19:00 `Europe/Warsaw` -> `POST /api/agents/weekly-review`):** generuje `wiki/dziennik/tydzien-YYYY-Www.md` z dniówek, `wiki/log.md`, otwartych zadań i pomysłów (z 3-krotnym retry przy `503`/`429` Gemini; w trakcie testu na żywo upstream Gemini miał okresowy szczyt obciążenia `503`/timeout).
-     - Skrypt `npm run vault:overview` zapewnia pełny przegląd zdalnego vaulta (`raw/inbox/`, `wiki/projekty/`, `wiki/pomysly/`, `wiki/obszary/` i integralność `wiki/index.md`).
+     - Skrypt `npm run vault:overview` zapewnia pełny przegląd zdalnego vaulta (ostatnie 8 commitów w `obsydianandwiki`, top 8 ostatnio zaktualizowanych stron `wiki/`, `raw/inbox/`, `wiki/projekty/`, `wiki/pomysly/`, `wiki/obszary/` i integralność `wiki/index.md`), a `AGENTS.md` + `SKILL.md` wymuszają pobranie świeżego stanu obu repozytoriów (`foxienews` + `obsydianandwiki`) na starcie każdego wznowienia.
    - **Cykl życia zadań, `POST /api/tasks/toggle`, wykluczenie `research.md` oraz autonomiczny Agent Zamykacz Zadań (`taskReconciler.ts` + `inboxOrganizer.ts` + `googleWorkspace.ts`):** `syncGitHubPush` nie zasila już kolekcji `tasks` z `**/research.md`, `index.md` ani `log.md`; `POST /api/tasks/toggle` odhacza zadania z UI i automatycznie zamyka powiązane wpisy w Google Tasks + przypomnienia w Google Calendar; wielokanałowe czyszczenie obejmuje wszystkie systemy naraz (Wiki + Firestore + Google Tasks + Google Calendar + przekreślanie rozliczonych ID w `## Synchronizacja Google` bez usuwania przyszłych wizyt): (1) Organizator czyta treść notatek i bieżące zadania/kalendarz Google (`completedTaskRefs`, `completeGoogleTasks`, `cancelCalendarEvents`) i od razu synchronizuje Firestore, (2) webhook GitHub po `docs(vault):` uruchamia `runTaskReconcilerAgent`, (3) dwukierunkowy sync z Google Tasks (`completeTask`, `listTasks`), (4) `taskReconciler` (`every 60 minutes`) analizuje także treść stron tematycznych (np. `toyota.md`) i czyści przeterminowane/wykonane wydarzenia z Google Calendar (`deleteCalendarEvent`) oraz zadania Google Tasks, oraz (5) `POST /api/agents/reconcile-tasks`. Zweryfikowano na żywo (`200 OK`, zamknięto zadanie w `toyota.md`, 3 zadania Google Tasks i usunięto wydarzenie `Telefon do Toyota Carter Gdańsk`, zachowując przyszłą wizytę `Wizyta w Toyocie`).
    - **Odporność na `502` / przeciążenia Gemini (`geminiRetry.ts` + `github.ts`):** Wszystkie wywołania Gemini (`POST /api/capture` audio oraz agenci chmurowi) korzystają ze wspólnego wrappera `callGeminiWithFallback` z limitem czasu na próbę (`22–30 s`) i automatycznym łańcuchem fallbacku modeli **`gemini-3.8-flash` → `gemini-3-flash-preview` → `gemini-3.5-flash-lite` → `gemini-flash-lite-latest`**, a `commitMarkdownToVault` ma retry przy przejściowych błędach GitHuba.
    - **Dwuetapowe odrzucanie pustych i śmieciowych nagrań (`gemini.ts`, `app.ts`, `inboxOrganizer.ts`):** Warstwa 1 w `POST /api/capture` analizuje ciszę PCM16 WAV (`analyzeWavSilence`) oraz beztreściowe transkrypcje (`isMeaninglessCaptureText` / `isEmpty` w promptcie audio) i zwraca `HTTP 200` (`discarded: true`, bez tworzenia pliku w `raw/inbox/`, co bezpiecznie opróżnia kolejkę SD na urządzeniu). Warstwa 2 w `inboxOrganizer.ts` (`detectEmptyInboxNote` + intent `discard`) usuwa osierocone puste/szumowe pliki z `raw/inbox/` bez tworzenia stron w `wiki/`, wpisów w `wiki/log.md` ani kopii w `raw/processed/`. Ponadto `buildCaptureMarkdown` i `inboxOrganizer.ts` zachowują jawną kategorię `category:` oraz niestandardowe tagi użytkownika (np. `offroad`).
@@ -71,9 +71,10 @@ Ten dokument jest głównym punktem wejścia po otwarciu nowego okna kontekstowe
 
 ## Następny krok (Next Action)
 
-1. **Priorytet 1 — Cotygodniowy mailing z podsumowaniem (szablon z liskiem) oraz architektura `[[pomysly/agent-ai-dla-developera]]`:**
-   - W aktywnej checkliście [[projekty/foxie-notes/zadania/etap-3-ux-i-stabilnosc|etap-3-ux-i-stabilnosc.md]] domknięto Quick Wins (odrzucanie pustych nagrań z Voicenotes + przycisk `+ Nowy tag` i wybór kategorii PARA w `web/`).
-   - Pozostałe otwarte zadania do realizacji:
+1. **Priorytet 1 — Redesign architektury UX aplikacji webowej (`web/`) oraz cotygodniowy mailing z podsumowaniem:**
+   - W aktywnej checkliście [[projekty/foxie-notes/zadania/etap-3-ux-i-stabilnosc|etap-3-ux-i-stabilnosc.md]] wdrożono obowiązkowe odświeżanie obu repozytoriów (`foxienews` + `obsydianandwiki`) przy wznowieniu oraz poszerzono `npm run vault:overview` o ostatnie commity i ostatnio zaktualizowane strony.
+   - Otwarte zadania do realizacji:
+     - **Redesign architektury UX aplikacji webowej (`web/` + `functions/`):** ekran startowy **Dziś / Co nowego** (feed zmian z ostatnich 7 dni + badge `NOWE`), zakładka **Kalendarz** (Google Calendar + zadania `@due` + dziennik), **Baza wiedzy** z własnymi kategoriami/tematami (`+ Nowa kategoria / temat`), sortowaniem po `updated_at` i zadaniami w kontekście, oraz `Ctrl+K`.
      - **Cotygodniowy mailing z podsumowaniem w Foxie Notes** (niedziela po południu, responsywny szablon HTML z motywem liska — do ustalenia kanał wysyłki: Gmail API vs Resend/SMTP).
      - **Architektura `[[pomysly/agent-ai-dla-developera]]`** z podziałem na zadania autonomiczne oraz wymagające akceptacji (HITL).
 
